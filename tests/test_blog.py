@@ -31,7 +31,9 @@ def test_chosen_title():
 def test_preview_text_contains_essentials():
     text = blog.preview_text(make_draft(), "https://x/admin/articles/9", ["zu lang"])
     assert "Titel A" in text and "Zusammenfassung" in text
-    assert "https://x/admin/articles/9" in text and "zu lang" in text
+    assert "zu lang" in text
+    # The link itself lives in a URL button, never inside the Markdown.
+    assert "https://x/admin/articles/9" not in text and "button below" in text
 
 
 def test_md_escape_escapes_specials():

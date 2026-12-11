@@ -193,7 +193,9 @@ def preview_text(draft: dict, admin_url, issues: list) -> str:
         md_escape(draft["summary"] or ""),
         "",
         f"Tags: {md_escape(', '.join(draft['tags']))}" if draft["tags"] else "",
-        f"📄 {md_link('Open the Google Doc draft', admin_url)}" if admin_url else "",
+        # The link is a URL button under the message, not a Markdown link: a
+        # Doc id with "_" (…XY_YEbCUI) sent as a text link would not open.
+        "📄 Open it with the button below" if admin_url else "",
         "",
         "Status: draft for review — goes to Shopify after approval",
     ]
@@ -274,9 +276,17 @@ async def _send_article_body(msg, body_html: str):
                              disable_web_page_preview=True)
 
 
-def preview_keyboard(draft_id: str, has_doc: bool = True) -> InlineKeyboardMarkup:
-    rows = [[InlineKeyboardButton("✅ Publish",
-                                  callback_data=f"blog:pub:{draft_id}")]]
+def preview_keyboard(draft_id: str, has_doc: bool = True,
+                     url: str = None) -> InlineKeyboardMarkup:
+    rows = []
+    if url:
+        # A URL button is never parsed as Markdown, so the link arrives exactly
+        # as stored, whatever characters the Doc id contains.
+        label = ("🛒 Open in Shopify admin" if "myshopify.com" in url
+                 or "/admin/" in url else "📄 Open the Google Doc")
+        rows.append([InlineKeyboardButton(label, url=url)])
+    rows.append([InlineKeyboardButton("✅ Publish",
+                                      callback_data=f"blog:pub:{draft_id}")])
     if has_doc:
         # Reviewing in the document is more natural than retyping in Telegram:
         # the comment sits on the passage it is about.
@@ -399,7 +409,8 @@ async def _create_and_preview(update, context, answers: dict, user_id: int):
         await _send_article_body(msg, draft["body_html"])
     await send_markdown(
         msg.reply_text, preview_text(draft, admin_url, check["issues"]),
-        reply_markup=preview_keyboard(draft_id), disable_web_page_preview=True)
+        reply_markup=preview_keyboard(draft_id, url=admin_url),
+        disable_web_page_preview=True)
 
 
 # --- text-step handling (router calls this) ---------------------------------
@@ -491,7 +502,8 @@ async def handle_step(step: str, update: Update, context: ContextTypes.DEFAULT_T
             await _send_article_body(update.effective_message, draft["body_html"])
         await send_markdown(
             update.effective_message.reply_text, preview_text(draft, admin_url, []),
-            reply_markup=preview_keyboard(draft_id), disable_web_page_preview=True)
+            reply_markup=preview_keyboard(draft_id, url=admin_url),
+            disable_web_page_preview=True)
     elif step == "blog:exttitle":
         gid = ctx.get("article_gid")
         services.db.set_step(user_id, None, ctx)
@@ -742,7 +754,8 @@ async def _write_from_keyword(update, context, pillar: str, kw, user_id: int,
                              image_pillar=pillar)
     await send_markdown(
         msg.reply_text, header + "\n\n" + preview_text(draft, admin_url, findings),
-        reply_markup=preview_keyboard(draft_id), disable_web_page_preview=True)
+        reply_markup=preview_keyboard(draft_id, url=admin_url),
+        disable_web_page_preview=True)
 
 
 # Room words that can be preferred: they are what the mockup filenames carry.
@@ -1722,7 +1735,8 @@ async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
         draft = services.db.get_draft(arg)
         await send_markdown(
             query.message.reply_text, preview_text(draft, draft.get("doc_url"), findings),
-            reply_markup=preview_keyboard(arg), disable_web_page_preview=True)
+            reply_markup=preview_keyboard(arg, url=draft.get("doc_url")),
+            disable_web_page_preview=True)
         return
 
     elif action == "regen":
@@ -1756,9 +1770,12 @@ async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 await query.edit_message_text(f"❌ Shopify error: {e}")
                 return
         services.db.log_audit(user_id, "title_toggle", gid or "-", "ok", new_choice)
+        # Until approval the article lives only in its Google Doc.
+        link = draft.get("doc_url") or (services.shopify.admin_url(gid) if gid else None)
         await send_markdown(
-            query.edit_message_text, preview_text(draft, services.shopify.admin_url(gid) if gid else None, []),
-            reply_markup=preview_keyboard(arg), disable_web_page_preview=True)
+            query.edit_message_text, preview_text(draft, link, []),
+            reply_markup=preview_keyboard(arg, url=link),
+            disable_web_page_preview=True)
 
     elif action == "editdraft":
         session = services.db.get_session(user_id)

@@ -28,8 +28,30 @@ def _unescaped_markers(text: str) -> list:
 
 def test_a_doc_link_with_an_underscore_cannot_break_the_preview():
     text = blog.preview_text(make_draft(), DOC, [])
-    assert f"]({DOC})" in text
+    assert DOC not in text
     assert _unescaped_markers(text) == []
+
+
+def test_the_doc_opens_from_a_url_button_exactly_as_stored():
+    """2026-12-09: a Doc link with "_" sent as a Markdown text link would not
+    open. A URL button is never parsed as Markdown, so the URL arrives intact."""
+    kb = blog.preview_keyboard("abc123", url=DOC)
+    first = kb.inline_keyboard[0][0]
+    assert first.url == DOC and "Google Doc" in first.text
+    datas = [b.callback_data for row in kb.inline_keyboard for b in row
+             if b.callback_data]
+    assert datas[0] == "blog:pub:abc123"                  # actions unchanged
+
+
+def test_a_shopify_admin_link_gets_its_own_label():
+    kb = blog.preview_keyboard("abc123", has_doc=False,
+                               url="https://x.myshopify.com/admin/articles/9")
+    assert "Shopify" in kb.inline_keyboard[0][0].text
+
+
+def test_no_link_button_without_a_link():
+    kb = blog.preview_keyboard("abc123")
+    assert all(b.url is None for row in kb.inline_keyboard for b in row)
 
 
 async def test_a_rejected_markdown_message_is_resent_as_plain_text():
