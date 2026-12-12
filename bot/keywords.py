@@ -4,10 +4,13 @@ The workbook is the manual research output (Google Ads Keyword Planner export).
 Numbers arrive in both German ("1.234,5", "Hoch") and English ("1234.5", "High")
 formats depending on which tab they were pasted into, so every parse tolerates both.
 """
+import logging
 import re
 from dataclasses import dataclass
 
 from openpyxl import load_workbook
+
+logger = logging.getLogger(__name__)
 
 MASTER_TAB = "All Keywords"
 
@@ -28,6 +31,10 @@ COMPETITION_RANK = {
     "hoch": 2, "high": 2,
     "unbekannt": 3, "unknown": 3, "": 3,
 }
+
+
+class KeywordSheetError(Exception):
+    """The live sheet could not be read; the text is shown to the operator."""
 
 
 @dataclass(frozen=True)
@@ -215,6 +222,7 @@ class LiveKeywordSheet(KeywordSheet):
         self._id = spreadsheet_id
         self._cache_seconds = cache_seconds
         self._tabs = None
+        self._tabs_at = 0.0
         self._rows = {}
         self._fetched = {}
 
@@ -223,17 +231,39 @@ class LiveKeywordSheet(KeywordSheet):
         return [t for t in self._all_tabs() if t != MASTER_TAB]
 
     def _all_tabs(self) -> list:
-        if self._tabs is None:
-            self._tabs = self._g.sheet_tabs(self._id)
+        # Refreshed like the rows: kept forever, a renamed tab broke every
+        # keyword action until the bot was restarted.
+        import time
+        now = time.time()
+        if self._tabs is None or now - self._tabs_at > self._cache_seconds:
+            try:
+                self._tabs = self._g.sheet_tabs(self._id)
+                self._tabs_at = now
+            except Exception as e:
+                if self._tabs is None:
+                    raise KeywordSheetError(self._UNREACHABLE) from e
+                logger.warning("Keyword sheet tabs unavailable, using the last "
+                               "known ones: %s", e)
         return list(self._tabs)
+
+    _UNREACHABLE = ("The Google keyword sheet cannot be read right now. "
+                    "Please try again in a minute.")
 
     def _values(self, pillar: str, fresh: bool = False) -> list:
         import time
         now = time.time()
         if (fresh or pillar not in self._rows
                 or now - self._fetched.get(pillar, 0) > self._cache_seconds):
-            self._rows[pillar] = self._g.sheet_values(self._id, pillar)
-            self._fetched[pillar] = now
+            try:
+                self._rows[pillar] = self._g.sheet_values(self._id, pillar)
+                self._fetched[pillar] = now
+            except Exception as e:
+                # Marks need exact row positions; for reading, the copy from a
+                # few minutes ago is better than no keywords at all.
+                if fresh or pillar not in self._rows:
+                    raise KeywordSheetError(self._UNREACHABLE) from e
+                logger.warning("Keyword tab %r unavailable, using the last known "
+                               "rows: %s", pillar, e)
         return self._rows[pillar]
 
     def keywords(self, pillar: str) -> list:
@@ -242,7 +272,9 @@ class LiveKeywordSheet(KeywordSheet):
             return []
         header = rows[0]
         cols = {str(h).strip(): i for i, h in enumerate(header) if h}
-        i_kw = cols.get("Keyword", 0)
+        if "Keyword" not in cols:
+            return []           # a notes tab, not a pillar: nothing to write about
+        i_kw = cols["Keyword"]
         i_vol = cols.get("Avg. monthly searches")
         i_comp = cols.get("Competition")
         i_idx = cols.get("Competition (indexed value)")
@@ -285,7 +317,9 @@ class LiveKeywordSheet(KeywordSheet):
                 continue
             header = [str(h).strip() for h in rows[0]]
             cols = {h: i for i, h in enumerate(header) if h}
-            i_kw = cols.get("Keyword", 0)
+            if "Keyword" not in cols:
+                continue
+            i_kw = cols["Keyword"]
             hits = [(n, row) for n, row in enumerate(rows[1:], start=2)
                     if len(row) > i_kw
                     and str(row[i_kw]).strip().lower() in wanted]

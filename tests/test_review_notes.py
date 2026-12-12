@@ -124,6 +124,7 @@ from types import SimpleNamespace                                    # noqa: E40
 from unittest.mock import AsyncMock                                  # noqa: E402
 
 from bot.claude_client import ClaudeError                            # noqa: E402
+from bot.doc_import import to_blocks                                 # noqa: E402
 from bot.modules import blog                                         # noqa: E402
 from tests.test_blog import make_cb_update, make_ctx, services       # noqa: E402,F401
 
@@ -137,8 +138,14 @@ def _note(key, text="Kürzen."):
 def _setup(services, notes):
     did = services.db.create_draft(111, "TA", "TB", "<p>alt</p>", "s", [])
     services.db.update_draft(did, doc_file_id="file1", doc_url=DOC_URL)
+    doc = {"html": "<p>alt</p>"}
+
+    def write(fid, title, body, *rest):
+        doc["html"] = body
     services.docs = SimpleNamespace(
-        review_notes=lambda fid: list(notes), update_draft=lambda *a: {})
+        review_notes=lambda fid: list(notes), update_draft=write,
+        read_article=lambda fid: {"title": "TA", "meta": "s",
+                                  "blocks": to_blocks(doc["html"])})
     services.claude.apply_review_notes = AsyncMock(return_value="<p>neu</p>")
     return did
 
@@ -146,8 +153,7 @@ def _setup(services, notes):
 async def _press(services, did):
     status = SimpleNamespace(edit_text=AsyncMock())
     u = make_cb_update(f"blog:docnotes:{did}")
-    u.callback_query.message = SimpleNamespace(
-        reply_text=AsyncMock(return_value=status))
+    u.effective_message.reply_text = AsyncMock(return_value=status)
     await blog.callbacks.__wrapped__(u, make_ctx(services))
     return status.edit_text.await_args
 

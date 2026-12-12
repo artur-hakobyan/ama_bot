@@ -27,6 +27,17 @@ These rules come from the project owner and are non-negotiable. They exist becau
 - **State lives in SQLite** (`bot/db.py`: sessions/drafts/audit_log), not in memory — the bot must survive restarts mid-conversation. Only short ids travel in `callback_data` (≤64 bytes); content is looked up in the drafts table.
 - **User/Claude-generated text in Markdown messages must go through `md_escape`** (`bot/modules/blog.py`) — unescaped `*_[` in a title makes Telegram reject the whole message.
 
+## Reliability invariants (audit, 2026-12-13)
+
+Each of these was broken on the live bot once, mostly without any error in the log.
+
+- **The Google Doc is where people edit.** Reviewers comment *and* correct text there. Anything that sends or rewrites an article calls `_pull_doc_edits` first; if the Doc cannot be read, stop and say so. After changing a draft, `_push_to_doc`, which also records `doc_body_html` — that is how a hand edit is told apart from a Doc the bot failed to update.
+- **State belongs to the draft or batch, not the session.** Opening a menu empties the session. Batch position, offered images and the Doc copy are columns on `drafts`.
+- **Never replace a preview with an error.** Answer with a new message; the preview's buttons are the only way to retry.
+- **Old messages keep their buttons.** Check the draft/batch status on every tap. A published article is never changed or deleted from a preview.
+- **Send dynamic Markdown through `send_markdown`**, links as URL buttons. It clips to Telegram's 4096 and falls back to plain text.
+- **No silent exits.** If an action stops, the operator is told what happened and what to press. Optional steps after publishing (images, notifications) must not be able to stop the batch.
+
 ## Language split (owner decision, 2026-07-21)
 
 **Bot UI is English; blog content is German.** All button labels, menus, prompts, status and error messages the operator sees in Telegram are English. Everything that ends up on the blog (articles, titles, summaries, tags) and everything passed into the Claude drafting prompts stays German — e.g. the "No specific design" button maps to the German value "kein bestimmtes Design" before it reaches the prompt. Keep new UI strings English and new content strings German.

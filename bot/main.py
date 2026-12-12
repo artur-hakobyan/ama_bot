@@ -11,10 +11,11 @@ from bot.claude_client import ClaudeClient, SEOWriter
 from bot.config import Config
 from bot.db import Database
 from bot.house_rules import HouseRules
-from bot.keywords import KeywordSheet
+from bot.keywords import KeywordSheet, KeywordSheetError
 from bot.modules import blog
 from bot.modules.registry import Services, main_menu_keyboard
 from bot.shopify_client import ShopifyClient
+from bot.telegram_request import build_request
 
 logging.basicConfig(format="%(asctime)s %(name)s %(levelname)s %(message)s",
                     level=logging.INFO)
@@ -54,6 +55,11 @@ async def text_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if mod.NAME == module_name:
                 await mod.handle_step(step, update, context)
                 return
+    # Silence here looked like a dead bot: the operator typed and got nothing.
+    await update.effective_message.reply_text(
+        "ℹ️ I am not waiting for a text right now. Use the buttons under the "
+        "message you want to act on, or pick something here:",
+        reply_markup=main_menu_keyboard(context.bot_data["modules"]))
 
 
 async def stop_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -82,6 +88,10 @@ async def rules_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     args = context.args if hasattr(context, "args") else []
     rules = services.rules
 
+    if rules is None:
+        await update.effective_message.reply_text("No house rules available.")
+        return
+
     if args and args[0].lower() in ("remove", "delete", "del") and len(args) > 1:
         try:
             index = int(args[1])
@@ -104,12 +114,16 @@ async def rules_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "No house rules yet.\n\nWhen you request a change during review, the bot "
             "decides whether it is a lasting rule and saves it here automatically.")
         return
-    lines = [f"{i}. {r.get('text_en') or r['text']}  _(added {r['added']})_"
+    from bot.modules.blog import chunk_text
+    lines = [f"{i}. {r.get('text_en') or r['text']}  (added {r.get('added', '?')})"
              for i, r in enumerate(entries, 1)]
-    await update.effective_message.reply_text(
-        "📌 *House rules applied to every article:*\n\n" + "\n\n".join(lines) +
-        "\n\nRemove one with `/rules remove <number>`.",
-        parse_mode="Markdown")
+    # Plain text in several messages: 88 rules are five times what Telegram
+    # accepts in one, and a "_" in any rule would have broken the markup.
+    text = (f"📌 House rules applied to every article ({len(entries)}):\n\n"
+            + "\n\n".join(lines)
+            + "\n\nRemove one with /rules remove NUMBER, e.g. /rules remove 2")
+    for part in chunk_text(text):
+        await update.effective_message.reply_text(part)
 
 
 async def health_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -141,6 +155,7 @@ async def team_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     Rules, used keywords and used images are already shared state; this makes
     the work itself visible so two operators do not review the same article.
     """
+    from bot.modules.blog import md_escape, send_markdown
     services = context.bot_data["services"]
     user = update.effective_user
     if user is None or not is_allowlisted(services.config, user.id):
@@ -153,8 +168,8 @@ async def team_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         for b in batches:
             who = "you" if b["user_id"] == user.id else f"`{b['user_id']}`"
             done = b["current_index"]
-            lines.append(f"• {who}: „{b['pillar']}“ — article {done + 1} of "
-                         f"{b['total']}")
+            lines.append(f"• {who}: „{md_escape(b['pillar'])}“ — article "
+                         f"{min(done + 1, b['total'])} of {b['total']}")
     else:
         lines.append("_No batch running._")
 
@@ -163,27 +178,35 @@ async def team_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         lines += ["", "*Waiting for review*"]
         for d in pending[:6]:
             who = "you" if d["user_id"] == user.id else f"`{d['user_id']}`"
-            lines.append(f"• {who}: {(d['title_a'] or '')[:46]}")
+            lines.append(f"• {who}: {md_escape((d['title_a'] or '')[:46])}")
 
     rules = services.rules.all() if services.rules else []
     lines += ["", f"Shared rules: {len(rules)} · /rules to see them",
               "_Rules, used keywords and used images are shared by everyone._"]
-    await update.effective_message.reply_text("\n".join(lines),
-                                              parse_mode="Markdown")
+    await send_markdown(update.effective_message.reply_text, "\n".join(lines))
 
 
 async def noop_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.callback_query.answer("Coming soon 🚧")
+    from bot.modules.blog import answer_quietly
+    user = update.effective_user
+    if user is None or not is_allowlisted(context.bot_data["services"].config,
+                                          user.id):
+        return
+    await answer_quietly(update.callback_query, "Coming soon 🚧")
 
 
 async def main_menu_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     from bot.modules.blog import answer_quietly
-    await answer_quietly(query)
     services = context.bot_data["services"]
     user = update.effective_user
-    if user is not None:
-        services.db.set_step(user.id, None, {})
+    if user is None or not is_allowlisted(services.config, user.id):
+        if user:
+            services.db.log_audit(user.id, "access", "main:menu", "denied",
+                                  "not allowlisted")
+        return
+    await answer_quietly(query)
+    services.db.set_step(user.id, None, {})
     await query.edit_message_text(
         MAIN_MENU_TEXT, reply_markup=main_menu_keyboard(context.bot_data["modules"]))
 
@@ -208,6 +231,24 @@ async def error_handler(update, context):
         # Polling drops (Telegram 502s, wifi, VPN) are transient and
         # self-healing: log one line, don't spam the chat or a stack trace.
         logging.getLogger(__name__).warning("Network hiccup: %s", err)
+        if not isinstance(update, Update):
+            return
+        # Someone's tap or message was being handled, and the retries ran out.
+        # Their action stopped half-way, so they must hear about it.
+        try:
+            await update.effective_message.reply_text(
+                "⚠️ The connection to Telegram dropped and this step may not be "
+                "finished. Please check the last message and try again.")
+        except Exception:
+            pass
+        return
+    if isinstance(err, KeywordSheetError):
+        logging.getLogger(__name__).warning("Keyword sheet: %s", err)
+        if isinstance(update, Update) and update.effective_message:
+            try:
+                await update.effective_message.reply_text(f"⚠️ {err}")
+            except Exception:
+                pass
         return
     logging.getLogger(__name__).error("Unhandled error", exc_info=err)
     if isinstance(update, Update) and update.effective_message:
@@ -258,8 +299,16 @@ async def weekly_batch_job(context: ContextTypes.DEFAULT_TYPE):
                     "refuses the message. They must send /start once.", user_id)
             else:
                 log.exception("Weekly batch failed for %s", user_id)
-        except Exception:
+        except Exception as e:
             log.exception("Weekly batch failed for %s", user_id)
+            services.db.log_audit(user_id, "weekly_batch", "-", "error",
+                                  str(e)[:200])
+            try:        # they were told "creating proposals…" and then nothing
+                await context.bot.send_message(
+                    user_id, "❌ The weekly batch could not be prepared. Start it "
+                    "yourself with Blog → ▶️ Run weekly batch now.")
+            except Exception:
+                pass
     if not reached:
         log.error("Weekly batch reached nobody — no operator has started the bot.")
 
@@ -267,6 +316,7 @@ async def weekly_batch_job(context: ContextTypes.DEFAULT_TYPE):
 def build_application(services: Services, modules) -> Application:
     app = (Application.builder()
            .token(services.config.telegram_bot_token)
+           .request(build_request())
            .post_init(_register_commands)
            .build())
     app.bot_data["services"] = services

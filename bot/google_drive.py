@@ -9,7 +9,10 @@ import re
 
 from google.oauth2 import service_account
 from googleapiclient.discovery import build
-from googleapiclient.http import MediaInMemoryUpload, MediaIoBaseDownload
+from googleapiclient.http import (HttpRequest, MediaInMemoryUpload,
+                                  MediaIoBaseDownload)
+
+from bot.doc_import import highlighted_passages, read_doc
 
 logger = logging.getLogger(__name__)
 
@@ -29,12 +32,28 @@ ROOM_PATTERN = re.compile(r"_([A-Za-zÄÖÜäöü][A-Za-zÄÖÜäöüß]+)(?:[\s
 OFFICE_ROOMS = ["Homeoffice", "Kanzlei", "Praxis", "Office", "Buero", "Büro"]
 
 
+class RetryingHttpRequest(HttpRequest):
+    """Google calls that retry by default.
+
+    The bot sits idle for days, so its first call often finds a connection
+    Google closed long ago; 429 and 5xx answers are routine as well. The library
+    retries all of these, but only when asked to on every single call.
+    """
+
+    RETRIES = 3
+
+    def execute(self, http=None, num_retries=0):
+        return super().execute(http=http, num_retries=num_retries or self.RETRIES)
+
+
 class GoogleClient:
     def __init__(self, credentials_path: str, credentials=None):
         creds = credentials or service_account.Credentials.from_service_account_file(
             credentials_path, scopes=SCOPES)
-        self._drive = build("drive", "v3", credentials=creds, cache_discovery=False)
-        self._sheets = build("sheets", "v4", credentials=creds, cache_discovery=False)
+        self._drive = build("drive", "v3", credentials=creds, cache_discovery=False,
+                            requestBuilder=RetryingHttpRequest)
+        self._sheets = build("sheets", "v4", credentials=creds, cache_discovery=False,
+                             requestBuilder=RetryingHttpRequest)
 
     # --- Drive ---------------------------------------------------------------
 
@@ -73,7 +92,7 @@ class GoogleClient:
             buf, self._drive.files().get_media(fileId=file_id))
         done = False
         while not done:
-            _, done = downloader.next_chunk()
+            _, done = downloader.next_chunk(num_retries=3)
         return buf.getvalue()
 
     # --- Sheets --------------------------------------------------------------
@@ -296,8 +315,9 @@ def user_credentials(client_secret_path: str, token_path: str, scopes=None):
     quota instead. The refresh token is obtained once in a browser and then
     reused; only an explicit revoke or a long gap requires signing in again.
     """
-    import json
     import os
+    import sys
+    from google.auth.exceptions import TransportError
     from google.auth.transport.requests import Request
     from google.oauth2.credentials import Credentials
     from google_auth_oauthlib.flow import InstalledAppFlow
@@ -309,8 +329,20 @@ def user_credentials(client_secret_path: str, token_path: str, scopes=None):
     if creds and creds.valid:
         return creds
     if creds and creds.expired and creds.refresh_token:
-        creds.refresh(Request())
+        try:
+            creds.refresh(Request())
+        except TransportError as e:
+            # No network yet (the server just booted). The token refreshes by
+            # itself on first use; giving up here disabled Docs until a restart.
+            logger.warning("Google sign-in not refreshed yet: %s", e)
+            return creds
     else:
+        if not sys.stdin or not sys.stdin.isatty():
+            # On the server nobody can answer a browser prompt: waiting for one
+            # would keep the whole bot from starting.
+            raise RuntimeError(
+                f"Google sign-in needed: no usable token in {token_path}. Run the "
+                "bot once in a terminal with a browser and copy the token over.")
         flow = InstalledAppFlow.from_client_secrets_file(client_secret_path, scopes)
         # Offline access is what makes the refresh token durable; without it the
         # bot would need a browser again within the hour.
@@ -339,9 +371,12 @@ def doc_name(number: int, title: str, when=None) -> str:
 def _article_html(title: str, body_html: str, meta: str, focus: str,
                   supporting: list, findings: list) -> bytes:
     """Article plus review context, as the reviewer reads it in Google Docs."""
-    extras = ", ".join(supporting or [])
+    from html import escape
+    title, meta, focus = (escape(x or "", quote=False) for x in (title, meta, focus))
+    extras = escape(", ".join(supporting or []), quote=False)
     warn = ("<h3>Please check / Bitte pr&uuml;fen</h3><ul>"
-            + "".join(f"<li>{f}</li>" for f in findings) + "</ul>") if findings else ""
+            + "".join(f"<li>{escape(str(f), quote=False)}</li>" for f in findings)
+            + "</ul>") if findings else ""
     return (f"<html><body>"
             f"<h1>{title}</h1>"
             f"<p><b>Focus Keyword:</b> {focus}<br>"
@@ -407,7 +442,8 @@ class GoogleDocs:
         return target
 
     def update_draft(self, file_id: str, title: str, body_html: str,
-                     meta: str, findings: list) -> dict:
+                     meta: str, findings: list, focus: str = "",
+                     supporting: list = None) -> dict:
         """Rewrite the document in place, keeping its id, name and comments.
 
         The reviewer's copy must show the corrected text, or the next round is
@@ -416,7 +452,8 @@ class GoogleDocs:
         return self._drive.files().update(
             fileId=file_id,
             media_body=MediaInMemoryUpload(
-                _article_html(title, body_html, meta, "", [], findings),
+                _article_html(title, body_html, meta, focus, supporting or [],
+                              findings),
                 mimetype="text/html"),
             fields="id,webViewLink", supportsAllDrives=True).execute()
 
@@ -468,19 +505,13 @@ class GoogleDocs:
         except Exception as e:
             logger.warning("Could not export %s for highlights: %s", file_id, e)
             return []
-        # Google emits highlights as CSS classes carrying a background colour;
-        # white is the page itself and never a mark.
-        classes = set(re.findall(
-            r"\.(c\d+)\s*\{[^}]*background-color:\s*#(?!ffffff\b)[0-9a-fA-F]{6}",
-            html))
-        found = []
-        for cls in classes:
-            for chunk in re.findall(rf'<span class="{cls}">(.*?)</span>', html,
-                                    re.S):
-                text = _unescape(re.sub(r"<[^>]+>", "", chunk)).strip()
-                if len(text) > 3:
-                    found.append({"quote": text, "note": "", "kind": "highlight"})
-        return found
+        return [{"quote": text, "note": "", "kind": "highlight"}
+                for text in highlighted_passages(html)]
+
+    def read_article(self, file_id: str) -> dict:
+        """Title, meta and article blocks as they stand in the Doc right now."""
+        return read_doc(self._drive.files().export(
+            fileId=file_id, mimeType="text/html").execute().decode("utf-8"))
 
     def create_draft(self, number: int, title: str, body_html: str, meta: str,
                      focus: str, supporting: list, findings: list) -> dict:

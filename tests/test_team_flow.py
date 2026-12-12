@@ -40,8 +40,7 @@ def test_images_are_offered_once_the_article_is_published():
 
     from bot.modules import blog
 
-    src = inspect.getsource(blog.callbacks)
-    publish = src.split('if action == "pub"')[1].split("elif action ==")[0]
+    publish = inspect.getsource(blog._publish)
     assert "_offer_images" in publish, "images are never offered after approval"
 
 
@@ -53,8 +52,7 @@ def test_the_comment_estimate_matches_the_measured_time():
 
     from bot.modules import blog
 
-    src = inspect.getsource(blog.callbacks)
-    notes = src.split('elif action == "docnotes"')[1].split("elif action ==")[0]
+    notes = inspect.getsource(blog._apply_doc_notes)
     assert "eta_seconds=180" in notes, "the estimate is still too optimistic"
 
 

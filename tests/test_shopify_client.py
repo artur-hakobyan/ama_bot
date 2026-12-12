@@ -62,7 +62,7 @@ async def test_transport_error_raises_shopify_error():
     def responder(request):
         raise httpx.ConnectError("dns lookup failed")
     c = make_client(responder)
-    with pytest.raises(ShopifyError, match="nicht erreichbar"):
+    with pytest.raises(ShopifyError, match="not reachable"):
         await c.get_article("gid://shopify/Article/1")
 
 

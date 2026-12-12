@@ -6,8 +6,12 @@ self-check. Rules are plain markdown so they stay readable, editable and
 removable — unlike model weights.
 """
 import json
+import logging
+import os
 from datetime import date
 from pathlib import Path
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_PATH = Path("house_rules.json")
 
@@ -22,15 +26,29 @@ class HouseRules:
             return []
         try:
             return json.loads(self._path.read_text())
-        except (json.JSONDecodeError, OSError):
+        except (json.JSONDecodeError, OSError) as e:
+            # Starting empty over this file would erase every learned rule at
+            # the next save, so the damaged copy is kept beside it.
+            logger.error("House rules unreadable (%s) — keeping a copy", e)
+            try:
+                os.replace(self._path, self._path.with_suffix(".corrupt.json"))
+            except OSError:
+                pass
             return []
 
     def _save(self):
-        self._path.write_text(json.dumps(self._rules, ensure_ascii=False, indent=2))
+        # Written beside and swapped in: a restart mid-write must not leave half
+        # a file behind.
+        tmp = self._path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(self._rules, ensure_ascii=False, indent=2))
+        os.replace(tmp, self._path)
 
     def add(self, text: str, source: str = "", text_en: str = "") -> dict:
         # `text` is the German instruction the writer receives; `text_en` is the
         # same rule for the operators, who read the bot in English.
+        for known in self._rules:
+            if known["text"].strip().casefold() == text.strip().casefold():
+                return known            # already learned; do not list it twice
         rule = {"text": text.strip(), "text_en": (text_en or "").strip(),
                 "added": date.today().isoformat(), "source": source[:120]}
         self._rules.append(rule)

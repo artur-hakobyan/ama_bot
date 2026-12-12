@@ -287,7 +287,7 @@ async def test_batch_runs_sequentially(services, monkeypatch):
     written = []
 
     async def fake_write(update, context, pillar, kw, user_id, proposal=None,
-                         batch_id=None):
+                         batch_id=None, batch_index=None):
         written.append(kw.keyword)
 
     monkeypatch.setattr(blog, "_write_from_keyword", fake_write)

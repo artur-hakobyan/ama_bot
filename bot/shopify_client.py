@@ -61,7 +61,9 @@ class ShopifyClient:
         self._client_id = client_id
         self._client_secret = client_secret
         self._token_expires_at = 0.0
-        self._client = client or httpx.AsyncClient(timeout=30)
+        # Retries cover failing to connect only, so a mutation never runs twice.
+        self._client = client or httpx.AsyncClient(
+            timeout=30, transport=httpx.AsyncHTTPTransport(retries=3))
 
     async def _access_token(self) -> str:
         """Static token if configured, else a cached client-credentials token.
@@ -84,12 +86,22 @@ class ShopifyClient:
         if resp.status_code != 200:
             raise ShopifyError(
                 f"Shopify token HTTP {resp.status_code}: {resp.text[:300]}")
-        payload = resp.json()
+        payload = self._json(resp)
+        if not payload.get("access_token"):
+            raise ShopifyError("Shopify token response had no access token")
         self._cached_token = payload["access_token"]
         self._token_expires_at = time.time() + float(payload.get("expires_in", 86399))
         return self._cached_token
 
-    async def _execute(self, query: str, variables: dict) -> dict:
+    @staticmethod
+    def _json(resp) -> dict:
+        try:
+            return resp.json()
+        except ValueError as e:
+            raise ShopifyError("Shopify answered with something other than JSON "
+                               "— please try again in a minute") from e
+
+    async def _execute(self, query: str, variables: dict, _retried=False) -> dict:
         headers = {"X-Shopify-Access-Token": await self._access_token(),
                    "Content-Type": "application/json"}
         try:
@@ -97,10 +109,14 @@ class ShopifyClient:
                 self._url, json={"query": query, "variables": variables},
                 headers=headers)
         except httpx.HTTPError as e:
-            raise ShopifyError(f"Shopify nicht erreichbar: {e}") from e
+            raise ShopifyError(
+                f"Shopify is not reachable: {e or type(e).__name__}") from e
+        if resp.status_code == 401 and not self._token and not _retried:
+            self._token_expires_at = 0.0    # revoked early: fetch a new one once
+            return await self._execute(query, variables, _retried=True)
         if resp.status_code != 200:
             raise ShopifyError(f"Shopify HTTP {resp.status_code}: {resp.text[:300]}")
-        data = resp.json()
+        data = self._json(resp)
         if data.get("errors"):
             raise ShopifyError(f"Shopify GraphQL errors: {data['errors']}")
         return data["data"]

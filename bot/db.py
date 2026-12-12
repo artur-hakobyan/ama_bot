@@ -24,6 +24,10 @@ CREATE TABLE IF NOT EXISTS drafts (
   doc_file_id TEXT,
   image_keyword TEXT,
   image_pillar TEXT,
+  images_json TEXT,
+  doc_body_html TEXT,
+  batch_id TEXT,
+  batch_index INTEGER,
   tags_json TEXT NOT NULL DEFAULT '[]',
   status TEXT NOT NULL DEFAULT 'pending',
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
@@ -78,7 +82,8 @@ CREATE TABLE IF NOT EXISTS audit_log (
 DRAFT_COLUMNS = {
     "shopify_article_gid", "chosen_title", "status",
     "title_a", "title_b", "body_html", "summary", "doc_url", "doc_file_id",
-    "image_keyword", "image_pillar",
+    "image_keyword", "image_pillar", "images_json", "batch_id", "batch_index",
+    "doc_body_html",
 }
 
 
@@ -244,6 +249,11 @@ class Database:
         """Every keyword that has been the focus of at least one article."""
         return set(self.keyword_use_counts("focus"))
 
+    def supporting_of_draft(self, draft_id: str) -> list:
+        return [r["keyword"] for r in self._conn.execute(
+            "SELECT keyword FROM keyword_uses WHERE draft_id = ?"
+            " AND role = 'supporting' ORDER BY id", (draft_id,))]
+
     def keywords_of_draft(self, draft_id: str) -> list:
         return [r["keyword"] for r in self._conn.execute(
             "SELECT DISTINCT keyword FROM keyword_uses WHERE draft_id = ?",
@@ -300,8 +310,12 @@ class Database:
 
     def next_article_number(self) -> int:
         """Sequential blog number used in the Google Doc filename."""
+        # Counted from the log as well: a discarded draft leaves the table, and
+        # its number must not be handed to the next document.
         row = self._conn.execute(
-            "SELECT COUNT(*) AS n FROM drafts WHERE doc_url IS NOT NULL").fetchone()
+            "SELECT MAX((SELECT COUNT(*) FROM drafts WHERE doc_url IS NOT NULL),"
+            " (SELECT COUNT(*) FROM audit_log WHERE action = 'doc_created'"
+            "  AND result = 'ok')) AS n").fetchone()
         return (row["n"] or 0) + 1
 
     # --- weekly batches ---
@@ -360,6 +374,27 @@ class Database:
             " ('proposed','running') ORDER BY created_at DESC LIMIT 1",
             (user_id,)).fetchone()
         return self.get_batch(row["id"]) if row else None
+
+    def running_batch(self, user_id: int):
+        """The operator's newest approved batch that still has articles to do."""
+        row = self._conn.execute(
+            "SELECT id FROM batches WHERE user_id = ? AND status = 'running'"
+            " ORDER BY created_at DESC, rowid DESC LIMIT 1", (user_id,)).fetchone()
+        return self.get_batch(row["id"]) if row else None
+
+    def close_running_batches(self, user_id: int):
+        self._conn.execute(
+            "UPDATE batches SET status = 'cancelled'"
+            " WHERE user_id = ? AND status = 'running'", (user_id,))
+        self._conn.commit()
+
+    def batch_draft(self, batch_id: str, index: int):
+        """The article of this batch step that is waiting for review, if any."""
+        row = self._conn.execute(
+            "SELECT id FROM drafts WHERE batch_id = ? AND batch_index = ?"
+            " AND status = 'pending' ORDER BY created_at DESC, rowid DESC LIMIT 1",
+            (batch_id, index)).fetchone()
+        return self.get_draft(row["id"]) if row else None
 
     def open_batches(self) -> list:
         """Every operator's unfinished batch, for the shared team view."""

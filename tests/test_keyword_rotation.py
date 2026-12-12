@@ -277,7 +277,7 @@ async def test_discarding_a_draft_releases_its_keywords_in_the_sheet(services):
     assert services.db.keyword_use_counts() == {"alpha": 1}
     assert "T (" in services.keywords.marked[-1]["alpha"]["focus"]
 
-    await blog.callbacks.__wrapped__(make_cb_update(f"blog:discard:{did}"),
+    await blog.callbacks.__wrapped__(make_cb_update(f"blog:discardok:{did}"),
                                      make_ctx(services))
     assert services.db.keyword_use_counts() == {}
     assert services.keywords.marked[-1]["alpha"] == {"focus": "", "supporting": ""}

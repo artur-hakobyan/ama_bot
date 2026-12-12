@@ -29,10 +29,23 @@ async def _run(err, monkeypatch):
 
 
 async def test_a_dropped_connection_stays_quiet(monkeypatch, caplog):
+    """Background polling reconnects by itself; there is nobody to tell."""
     with caplog.at_level(logging.WARNING):
-        msg = await _run(NetworkError("Bad Gateway"), monkeypatch)
-    msg.reply_text.assert_not_awaited()
+        await error_handler(None, SimpleNamespace(error=NetworkError("Bad Gateway")))
     assert "Network hiccup" in caplog.text
+    assert "Unhandled" not in caplog.text
+
+
+async def test_an_interrupted_action_is_reported(monkeypatch):
+    """The operator's step stopped half-way; silence left them waiting."""
+    msg = await _run(NetworkError("httpx.ReadError"), monkeypatch)
+    assert "try again" in msg.reply_text.await_args.args[0]
+
+
+async def test_an_unreadable_sheet_is_explained(monkeypatch):
+    from bot.keywords import KeywordSheetError
+    msg = await _run(KeywordSheetError("The sheet cannot be read"), monkeypatch)
+    assert "The sheet cannot be read" in msg.reply_text.await_args.args[0]
 
 
 async def test_a_double_tap_is_ignored(monkeypatch, caplog):

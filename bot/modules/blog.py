@@ -1,7 +1,9 @@
 import asyncio
 import html as html_lib
+import json
 import logging
 import re
+import time
 from html.parser import HTMLParser
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
@@ -10,6 +12,7 @@ from telegram.ext import CallbackQueryHandler, ContextTypes
 from bot.auth import authorized
 from bot.claude_client import (ClaudeError, classify_feedback,
                                propose_articles)
+from bot.doc_import import DocUnreadable, merge_body
 from bot.google_drive import DriveQuotaError
 from bot.shopify_client import ShopifyError
 
@@ -114,12 +117,20 @@ class Progress:
         return False
 
     async def done(self, text: str, **kwargs):
-        """Replace the spinner with a final, static line."""
+        """Replace the spinner with a final, static line.
+
+        This line carries the result or the error, so unlike the animation it
+        must arrive: if the edit fails, it is sent as a message of its own.
+        """
         try:
             await self._message.edit_text(text, **kwargs)
             self._last = text
-        except Exception:
-            pass
+        except Exception as e:
+            logger.warning("Could not edit the status line (%s) — sending it", e)
+            try:
+                await self._message.reply_text(text, **kwargs)
+            except Exception as e2:
+                logger.warning("Could not send the status line either: %s", e2)
 
 
 # --- pure helpers -----------------------------------------------------------
@@ -166,6 +177,28 @@ def _markdown_to_plain(text: str) -> str:
     return "".join(out)
 
 
+TELEGRAM_LIMIT = 4096
+
+
+def telegram_len(text: str) -> int:
+    """Telegram counts UTF-16 units: an emoji is two characters, not one."""
+    return len(text.encode("utf-16-le")) // 2
+
+
+def clip(text: str, limit: int = TELEGRAM_LIMIT - 60) -> str:
+    """Shorten to what one message can hold, cutting between lines so no markup
+    is left half open. A rejected message would take its buttons with it."""
+    if telegram_len(text) <= limit:
+        return text
+    lines = text.split("\n")
+    while len(lines) > 1 and telegram_len("\n".join(lines)) > limit:
+        lines.pop()
+    short = "\n".join(lines)
+    if telegram_len(short) > limit:
+        short = short[:limit // 2]
+    return short + "\n… (shortened)"
+
+
 async def send_markdown(send, text: str, **kwargs):
     """Send with legacy Markdown; if Telegram rejects the markup, send it plain.
 
@@ -173,6 +206,7 @@ async def send_markdown(send, text: str, **kwargs):
     formatting slip must cost the formatting, not the message.
     """
     from telegram.error import BadRequest
+    text = clip(text)
     try:
         return await send(text, parse_mode="Markdown", **kwargs)
     except BadRequest as e:
@@ -262,6 +296,8 @@ def chunk_text(text: str, limit: int = 3900) -> list:
     while len(text) > limit:
         cut = text.rfind("\n\n", 0, limit)
         if cut < limit // 2:
+            cut = text.rfind("\n", 0, limit)       # a long list has no blank lines
+        if cut < limit // 2:
             cut = limit
         chunks.append(text[:cut])
         text = text[cut:].lstrip("\n")
@@ -271,9 +307,116 @@ def chunk_text(text: str, limit: int = 3900) -> list:
 
 
 async def _send_article_body(msg, body_html: str):
+    from telegram.error import BadRequest
     for chunk in chunk_text(html_to_telegram(body_html)):
-        await msg.reply_text(chunk, parse_mode="HTML",
-                             disable_web_page_preview=True)
+        try:
+            await msg.reply_text(chunk, parse_mode="HTML",
+                                 disable_web_page_preview=True)
+        except BadRequest as e:
+            logger.warning("Article HTML rejected (%s) — sending plain text", e)
+            await msg.reply_text(html_lib.unescape(re.sub(r"<[^>]+>", "", chunk)),
+                                 disable_web_page_preview=True)
+
+
+async def _send_preview(msg, services, draft: dict, issues: list = (),
+                        header: str = "", admin_url: str = None):
+    """The review message: text, link and buttons that all fit this draft."""
+    link = draft.get("doc_url") or admin_url
+    if not link and draft.get("shopify_article_gid"):
+        link = services.shopify.admin_url(draft["shopify_article_gid"])
+    if not link:
+        # Nowhere to open it, so the article itself has to come along.
+        await _send_article_body(msg, draft["body_html"])
+    await send_markdown(
+        msg.reply_text, header + preview_text(draft, link, list(issues)),
+        reply_markup=preview_keyboard(draft["id"], url=link,
+                                      has_doc=bool(draft.get("doc_file_id"))),
+        disable_web_page_preview=True)
+
+
+async def _learn_rule(services, user_id: int, text: str):
+    """Keep feedback that should hold for every later article.
+
+    Returns {"de", "en"} when a rule was saved, else None. A failed
+    classification must never block the edit the feedback was about.
+    """
+    if services.rules is None or not text.strip():
+        return None
+    try:
+        verdict = await classify_feedback(services.claude, text)
+    except ClaudeError as e:
+        logger.warning("Could not classify feedback: %s", e)
+        return None
+    if not (verdict.get("is_general_rule") and verdict.get("rule_text")):
+        return None
+    de, en = verdict["rule_text"], verdict.get("rule_text_en") or ""
+    services.rules.add(de, source=text[:120], text_en=en)
+    services.db.log_audit(user_id, "rule_added", "-", "ok", (en or de)[:200])
+    return {"de": de, "en": en}
+
+
+async def _pull_doc_edits(msg, services, draft: dict, user_id: int) -> str:
+    """Take over what was corrected by hand in the Google Doc.
+
+    Returns "" when the draft now matches the Doc, or why that failed. The
+    reviewer fixes wording right in the document; publishing the bot's own copy
+    put sentences online that had been deleted there.
+    """
+    if services.docs is None or not draft.get("doc_file_id"):
+        return ""
+    try:
+        doc = await asyncio.to_thread(services.docs.read_article,
+                                      draft["doc_file_id"])
+        merged = merge_body(draft["body_html"], doc["blocks"],
+                            draft.get("doc_body_html"))
+    except DocUnreadable as e:
+        return str(e)
+    except Exception as e:
+        logger.warning("Could not read the Doc of %s: %s", draft["id"], e)
+        return "Google did not return the document"
+    changes, what = {}, []
+    if merged is not None:
+        changes["body_html"] = changes["doc_body_html"] = merged[0]
+        what.append(f"{merged[1]} passage(s)")
+    squash = lambda t: re.sub(r"\s+", " ", t or "").strip()      # noqa: E731
+    if doc["meta"] and doc["meta"] != squash(draft["summary"]):
+        changes["summary"] = doc["meta"]
+        what.append("the meta description")
+    if doc["title"] and doc["title"] not in (squash(draft["title_a"]),
+                                             squash(draft["title_b"])):
+        changes["title_a" if draft["chosen_title"] == "a" else "title_b"] = \
+            doc["title"]
+        what.append("the title")
+    if changes:
+        services.db.update_draft(draft["id"], **changes)
+        services.db.log_audit(user_id, "doc_edits_imported", draft["id"], "ok",
+                              ", ".join(what))
+        await msg.reply_text("✍️ Took over your corrections from the Google Doc: "
+                             + ", ".join(what) + ".")
+    return ""
+
+
+async def _push_to_doc(services, draft: dict, findings: list) -> bool:
+    """Show the current article in the Doc; False when Google refused."""
+    if services.docs is None or not draft.get("doc_file_id"):
+        return True
+    try:
+        await asyncio.to_thread(
+            services.docs.update_draft, draft["doc_file_id"], chosen_title(draft),
+            draft["body_html"], draft["summary"] or "", findings,
+            draft.get("image_keyword") or "",
+            services.db.supporting_of_draft(draft["id"]))
+        services.db.update_draft(draft["id"], doc_body_html=draft["body_html"])
+        return True
+    except Exception as e:
+        logger.warning("Could not update the Doc: %s", e)
+        services.db.log_audit(draft["user_id"], "doc_update", draft["id"], "error",
+                              str(e)[:200])
+        return False
+
+
+DOC_NOT_UPDATED = ("⚠️ The article is saved, but the Google Doc could not be "
+                   "updated and still shows the old text.")
 
 
 def preview_keyboard(draft_id: str, has_doc: bool = True,
@@ -377,7 +520,13 @@ async def _create_and_preview(update, context, answers: dict, user_id: int):
             draft_data = await services.claude.draft_article(
                 topic, design, answers.get("must", "-"))
             await spinner.set_label("self-check")
-            check = await services.claude.self_check(draft_data)
+            try:
+                check = await services.claude.self_check(draft_data)
+            except ClaudeError as e:        # the article exists; keep it
+                logger.warning("Self-check failed: %s", e)
+                check = {"ok": False, "issues": [
+                    "The automatic self-check did not run — please read the "
+                    "article yourself."]}
         await spinner.done("✅ Draft written.")
     except ClaudeError as e:
         services.db.log_audit(user_id, "draft", "-", "error", str(e))
@@ -404,13 +553,66 @@ async def _create_and_preview(update, context, answers: dict, user_id: int):
         services.db.log_audit(user_id, "article_create", "-", "ok",
                               f"draft {draft_id} (local only, Shopify off)")
         admin_url = None
-    draft = services.db.get_draft(draft_id)
-    if admin_url is None:
-        await _send_article_body(msg, draft["body_html"])
-    await send_markdown(
-        msg.reply_text, preview_text(draft, admin_url, check["issues"]),
-        reply_markup=preview_keyboard(draft_id, url=admin_url),
-        disable_web_page_preview=True)
+    await _send_preview(msg, services, services.db.get_draft(draft_id),
+                        check["issues"], admin_url=admin_url)
+    return draft_id
+
+
+ALREADY_LIVE = ("ℹ️ This article is already published. To change it, use "
+                "Blog → ✏️ Edit existing; to remove it, 🗑 Delete existing.")
+
+
+async def _edit_draft(update, context, services, draft: dict, text: str,
+                      user_id: int):
+    """Revise a draft from an instruction typed in the chat."""
+    msg = update.effective_message
+    problem = await _pull_doc_edits(msg, services, draft, user_id)
+    if problem:
+        await msg.reply_text(
+            f"⚠️ Nothing was changed: {problem}. The Doc may hold corrections "
+            "that would be lost. Please try again in a minute.")
+        await _send_preview(msg, services, draft)
+        return
+    draft = services.db.get_draft(draft["id"])
+    gid = draft.get("shopify_article_gid")
+    status = await msg.reply_text("✍️ Claude is revising …")
+    spinner = Progress(status, "✍️ Revising", eta_seconds=60)
+    try:
+        async with spinner:
+            new_body = await services.claude.revise_article(draft["body_html"], text)
+            if gid:
+                await services.shopify.update_article(gid, {"body": new_body})
+        await spinner.done("✅ Revised.")
+    except (ClaudeError, ShopifyError) as e:
+        services.db.log_audit(user_id, "article_edit", gid or "-", "error", str(e))
+        await spinner.done(f"❌ Error: {e}")
+        await _send_preview(msg, services, draft)       # keep the buttons in reach
+        return
+    services.db.update_draft(draft["id"], body_html=new_body)
+    services.db.log_audit(user_id, "article_edit", gid or "-", "ok", text[:200])
+    draft = services.db.get_draft(draft["id"])
+    if not await _push_to_doc(services, draft, []):
+        await msg.reply_text(DOC_NOT_UPDATED)
+
+    # The learning loop: a correction meant as a general rule is remembered
+    # for every future article, not just applied to this one.
+    rule = await _learn_rule(services, user_id, text)
+    if rule:
+        shown = md_escape(rule["en"] or rule["de"])
+        de_line = (f"\n_DE (as the writer receives it):_ "
+                   f"„{md_escape(rule['de'])}“") if rule["en"] else ""
+        await send_markdown(
+            msg.reply_text,
+            "📌 Saved as a permanent rule for future articles:\n"
+            f"„{shown}“{de_line}\n\nUse /rules to review or remove it.")
+        # A rule applies to everyone's articles from now on.
+        await notify_team(
+            context, services, user_id,
+            f"📌 *{md_escape(_actor_name(update))}* taught the bot "
+            f"a new rule:\n„{shown}“"
+            "\n\n_It applies to every article from now on. "
+            "Use /rules to review or remove it._")
+    await _send_preview(msg, services, draft)
 
 
 # --- text-step handling (router calls this) ---------------------------------
@@ -451,59 +653,10 @@ async def handle_step(step: str, update: Update, context: ContextTypes.DEFAULT_T
                 "⚠️ This draft no longer exists.",
                 reply_markup=blog_menu_keyboard())
             return
-        status = await update.effective_message.reply_text("✍️ Claude is revising …")
-        spinner = Progress(status, "✍️ Revising", eta_seconds=60)
-        gid = draft.get("shopify_article_gid")
-        try:
-            async with spinner:
-                new_body = await services.claude.revise_article(
-                    draft["body_html"], text)
-                if gid:
-                    await services.shopify.update_article(gid, {"body": new_body})
-            await spinner.done("✅ Revised.")
-        except (ClaudeError, ShopifyError) as e:
-            services.db.log_audit(user_id, "article_edit", gid or "-", "error", str(e))
-            await update.effective_message.reply_text(f"❌ Error: {e}")
+        if draft.get("status") == "published":
+            await update.effective_message.reply_text(ALREADY_LIVE)
             return
-        services.db.update_draft(draft_id, body_html=new_body)
-        services.db.log_audit(user_id, "article_edit", gid or "-", "ok", text[:200])
-
-        # The learning loop: a correction meant as a general rule is remembered
-        # for every future article, not just applied to this one.
-        if services.rules is not None:
-            try:
-                verdict = await classify_feedback(services.claude, text)
-                if verdict.get("is_general_rule") and verdict.get("rule_text"):
-                    rule_en = verdict.get("rule_text_en") or ""
-                    services.rules.add(verdict["rule_text"], source=text[:120],
-                                       text_en=rule_en)
-                    services.db.log_audit(user_id, "rule_added", "-", "ok",
-                                          (rule_en or verdict["rule_text"])[:200])
-                    de_line = (f"\n_DE (as the writer receives it):_ "
-                               f"„{md_escape(verdict['rule_text'])}“") if rule_en else ""
-                    await update.effective_message.reply_text(
-                        "📌 Saved as a permanent rule for future articles:\n"
-                        f"„{md_escape(rule_en or verdict['rule_text'])}“"
-                        f"{de_line}\n\n"
-                        "Use /rules to review or remove it.",
-                        parse_mode="Markdown")
-                    # A rule applies to everyone's articles from now on.
-                    await notify_team(
-                        context, services, user_id,
-                        f"📌 *{md_escape(_actor_name(update))}* taught the bot "
-                        f"a new rule:\n„{md_escape(rule_en or verdict['rule_text'])}“"
-                        "\n\n_It applies to every article from now on. "
-                        "Use /rules to review or remove it._")
-            except ClaudeError:
-                pass  # a failed classification must never block the edit itself
-        draft = services.db.get_draft(draft_id)
-        admin_url = services.shopify.admin_url(gid) if gid else None
-        if admin_url is None:
-            await _send_article_body(update.effective_message, draft["body_html"])
-        await send_markdown(
-            update.effective_message.reply_text, preview_text(draft, admin_url, []),
-            reply_markup=preview_keyboard(draft_id, url=admin_url),
-            disable_web_page_preview=True)
+        await _edit_draft(update, context, services, draft, text, user_id)
     elif step == "blog:exttitle":
         gid = ctx.get("article_gid")
         services.db.set_step(user_id, None, ctx)
@@ -639,9 +792,31 @@ async def _record_keywords(services, user_id: int, draft_id: str, pillar: str,
                           + ", ".join(supporting)[:150])
     await _sync_keyword_marks(services, [focus, *supporting], user_id)
 
+def _approved_plan(proposal) -> str:
+    """The title and outline the operator approved, for the writer.
+
+    They were shown for approval and then never passed on: the article came back
+    under another title, and "more about design" changed only the proposal.
+    """
+    if not proposal or not proposal.get("title"):
+        return "-"
+    points = "\n".join(f"  - {o}" for o in proposal.get("outline") or [])
+    return (f"Der Redakteur hat dieses Konzept freigegeben — halte dich daran.\n"
+            f"Titel (title_a, unverändert): {proposal['title']}\n"
+            + (f"Gliederung (englische Stichpunkte, der Artikel ist deutsch):\n"
+               f"{points}\n" if points else "")
+            + (f"Nutzen für den Leser: {proposal['value']}"
+               if proposal.get("value") else ""))
+
+
 async def _write_from_keyword(update, context, pillar: str, kw, user_id: int,
-                              proposal: dict = None, batch_id: str = None):
-    """Run the three-pass SEO pipeline and file the result as a Shopify draft."""
+                              proposal: dict = None, batch_id: str = None,
+                              batch_index: int = None, replacing: bool = False):
+    """Run the SEO pipeline and file the result for review.
+
+    Returns the new draft's id, or None when writing failed. `replacing` means
+    an older version still exists, so a failure leaves the batch as it was.
+    """
     services = context.bot_data["services"]
     msg = update.effective_message
     status = await msg.reply_text(f"✍️ Writing \u201e{kw.keyword}\u201c …")
@@ -674,29 +849,33 @@ async def _write_from_keyword(update, context, pillar: str, kw, user_id: int,
         async with spinner:
             draft_data, findings = await services.writer.write(
                 kw.keyword, pillar, supporting, internal_links=links,
-                on_progress=progress)
+                must_include=_approved_plan(proposal), on_progress=progress)
     except ClaudeError as e:
         services.db.log_audit(user_id, "seo_draft", kw.keyword, "error", str(e))
         await spinner.done(f"❌ \u201e{kw.keyword}\u201c failed: {e}")
         # A failed article used to end the batch silently, abandoning the
         # remaining ones with no way back in. Offer the two ways forward.
-        if batch_id:
+        if batch_id and not replacing:
+            at = f"{batch_id}:{batch_index}" if batch_index is not None else batch_id
             await msg.reply_text(
-                f"The batch is paused at \u201e{md_escape(kw.keyword)}\u201c.",
+                f"The batch is paused at \u201e{kw.keyword}\u201c.",
                 reply_markup=InlineKeyboardMarkup([
-                    [InlineKeyboardButton(
-                        "🔄 Retry this article",
-                        callback_data=f"blog:bretry:{batch_id}")],
-                    [InlineKeyboardButton(
-                        "⏭ Skip to the next one",
-                        callback_data=f"blog:bskip:{batch_id}")],
+                    [InlineKeyboardButton("🔄 Retry this article",
+                                          callback_data=f"blog:bretry:{at}")],
+                    [InlineKeyboardButton("⏭ Skip to the next one",
+                                          callback_data=f"blog:bskip:{at}")],
                 ]))
-        return
+        return None
     await spinner.done(f"✅ \u201e{kw.keyword}\u201c written.")
 
     draft_id = services.db.create_draft(
         user_id, draft_data["title_a"], draft_data["title_b"],
         draft_data["body_html"], draft_data["summary"], draft_data["tags"])
+    # Saved with the draft itself: the session forgets the batch as soon as the
+    # operator opens a menu, and the batch then waited forever.
+    services.db.update_draft(draft_id, image_keyword=kw.keyword,
+                             image_pillar=pillar, batch_id=batch_id,
+                             batch_index=batch_index)
     await _record_keywords(services, user_id, draft_id, pillar, kw.keyword,
                            supporting, draft_data["title_a"])
     ctx = services.db.get_session(user_id)["context"]
@@ -716,7 +895,8 @@ async def _write_from_keyword(update, context, pillar: str, kw, user_id: int,
                 draft_data["summary"], kw.keyword, supporting, findings)
             doc_url = doc.get("webViewLink")
             services.db.update_draft(draft_id, doc_url=doc_url,
-                                     doc_file_id=doc.get("id"))
+                                     doc_file_id=doc.get("id"),
+                                     doc_body_html=draft_data["body_html"])
             services.db.log_audit(user_id, "doc_created", doc.get("name", ""), "ok",
                                   doc_url or "")
         except DriveQuotaError as e:
@@ -726,8 +906,12 @@ async def _write_from_keyword(update, context, pillar: str, kw, user_id: int,
                 "My Drive folder. Convert it to a Shared Drive to enable this.")
         except Exception as e:
             logger.warning("Google Doc draft failed: %s", e)
+            services.db.log_audit(user_id, "doc_created", draft_id, "error",
+                                  str(e)[:200])
+            await msg.reply_text(
+                "⚠️ The Google Doc could not be created, so the article follows "
+                "here in the chat. Use ✏️ Edit to request changes.")
     services.db.log_audit(user_id, "seo_draft", kw.keyword, "ok", f"draft {draft_id}")
-    admin_url = doc_url
 
     from bot import style_check
     words = style_check.word_count(draft_data["body_html"])
@@ -750,12 +934,8 @@ async def _write_from_keyword(update, context, pillar: str, kw, user_id: int,
                    + "\n".join(f"• {md_escape(str(u))}" for u in uncertain[:6]))
     # Images come after the text is approved: judging both at once splits the
     # reviewer's attention, and a rejected article makes its mockups moot.
-    services.db.update_draft(draft_id, image_keyword=kw.keyword,
-                             image_pillar=pillar)
-    await send_markdown(
-        msg.reply_text, header + "\n\n" + preview_text(draft, admin_url, findings),
-        reply_markup=preview_keyboard(draft_id, url=admin_url),
-        disable_web_page_preview=True)
+    await _send_preview(msg, services, draft, findings, header=header + "\n\n")
+    return draft_id
 
 
 # Room words that can be preferred: they are what the mockup filenames carry.
@@ -797,9 +977,8 @@ async def _image_feedback(update, context, ctx: dict, instruction: str,
                               ", ".join(words))
         await msg.reply_text(
             "📌 Saved for every future article:\n"
-            f"„Prefer images with {md_escape(', '.join(words))} in the title“\n\n"
-            "Use /rules to review or remove it.",
-            parse_mode="Markdown")
+            f"„Prefer images with {', '.join(words)} in the title“\n\n"
+            "Use /rules to review or remove it.")
     else:
         services.db.log_audit(user_id, "image_feedback", "-", "ok",
                               instruction[:200])
@@ -811,8 +990,22 @@ async def _image_feedback(update, context, ctx: dict, instruction: str,
         await _offer_images(msg, services, draft_id, keyword, pillar, user_id)
 
 
+async def _pillar_at(query, services, arg):
+    """The pillar behind a button, or None (and a fresh list) if it is gone."""
+    pillars = services.keywords.pillars if services.keywords else []
+    try:
+        return pillars[int(arg)]
+    except (TypeError, ValueError, IndexError):
+        await query.edit_message_text("⚠️ The tabs of the keyword sheet have "
+                                      "changed. Please choose again.",
+                                      reply_markup=blog_menu_keyboard())
+        return None
+
+
 async def _show_keyword(query, services, pillar_index: int, offset: int = 0):
-    pillar = services.keywords.pillars[pillar_index]
+    pillar = await _pillar_at(query, services, pillar_index)
+    if pillar is None:
+        return None, None
     uses = services.db.keyword_use_counts()
     ranked = services.keywords.ranked(pillar, uses)
     if not ranked:
@@ -820,7 +1013,8 @@ async def _show_keyword(query, services, pillar_index: int, offset: int = 0):
             f"⚠️ „{pillar}“ has no keywords in the sheet.",
             reply_markup=blog_menu_keyboard())
         return None, None
-    kw = ranked[min(offset, len(ranked) - 1)]
+    offset = min(offset, len(ranked) - 1)
+    kw = ranked[offset]
     times = uses.get(kw.keyword.lower(), 0)
     sheet = services.keywords
     stats = (f"📈 {kw.volume:,}/month · Competition: {kw.competition or 'unknown'}"
@@ -831,9 +1025,8 @@ async def _show_keyword(query, services, pillar_index: int, offset: int = 0):
             f"🔑 *{md_escape(kw.keyword)}*\n{stats}")
     if times:
         text += f"\n_Already used in {times} article(s)._"
-    await query.edit_message_text(
-        text, reply_markup=keyword_confirm_keyboard(pillar_index),
-        parse_mode="Markdown")
+    await send_markdown(query.edit_message_text, text,
+                        reply_markup=keyword_confirm_keyboard(pillar_index))
     return pillar, kw
 
 
@@ -856,6 +1049,24 @@ def _image_prefs(services) -> list:
 
 async def _offer_images(msg, services, draft_id: str, keyword: str, pillar: str,
                         user_id: int = None):
+    """Offer mockups; any trouble here is logged, never raised.
+
+    Images come after an article is live and before the batch moves on. A photo
+    Telegram refused used to stop the batch at that point.
+    """
+    try:
+        await _show_images(msg, services, draft_id, keyword, pillar, user_id)
+    except Exception as e:
+        logger.warning("Could not offer images for %s: %s", draft_id, e)
+        try:
+            await msg.reply_text("ℹ️ The mockups could not be shown this time. "
+                                 "The article itself is not affected.")
+        except Exception:
+            pass
+
+
+async def _show_images(msg, services, draft_id: str, keyword: str, pillar: str,
+                       user_id: int = None):
     """Show 2-3 matching mockups, or offer to generate one when none fit."""
     from bot.google_drive import image_brief, suggest_images
 
@@ -872,11 +1083,10 @@ async def _offer_images(msg, services, draft_id: str, keyword: str, pillar: str,
 
     if not picks:
         await msg.reply_text(
-            "🖼 No suitable mockup found in _All Mockups.\n\n"
-            f"Suggested image to create:\n_{md_escape(image_brief(keyword, pillar))}_",
+            "🖼 No suitable mockup found in the “_All Mockups” folder.\n\n"
+            f"Suggested image to create:\n{image_brief(keyword, pillar)}",
             reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton(
-                "🎨 Generate an image", callback_data=f"blog:genimg:{draft_id}")]]),
-            parse_mode="Markdown")
+                "🎨 Generate an image", callback_data=f"blog:genimg:{draft_id}")]]))
         return
 
     from telegram import InputMediaPhoto
@@ -884,7 +1094,8 @@ async def _offer_images(msg, services, draft_id: str, keyword: str, pillar: str,
     for n, pick in enumerate(picks, 1):
         try:
             data = services.google.download(pick["id"])
-        except Exception:
+        except Exception as e:
+            logger.warning("Could not load mockup %s: %s", pick["name"], e)
             continue
         media.append(InputMediaPhoto(data, caption=f"{n}. {pick['name'][:180]}"))
         buttons.append([InlineKeyboardButton(f"✅ Use image {n}",
@@ -894,6 +1105,10 @@ async def _offer_images(msg, services, draft_id: str, keyword: str, pillar: str,
     await msg.reply_media_group(media)
     buttons.append([InlineKeyboardButton("🎨 Generate instead",
                                          callback_data=f"blog:genimg:{draft_id}")])
+    # Kept with the draft, for every position a button can carry: the session is
+    # overwritten by the next article and emptied by every menu.
+    services.db.update_draft(draft_id, images_json=json.dumps(
+        [{"id": p["id"], "name": p["name"]} for p in picks]))
     # Typing here used to reach nothing. The reviewer's instinct is to say what
     # is wrong with the selection, and that instruction should shape every later
     # article, not just be re-picked by hand each week.
@@ -901,11 +1116,6 @@ async def _offer_images(msg, services, draft_id: str, keyword: str, pillar: str,
         ctx = services.db.get_session(user_id)["context"]
         ctx["draft_id"] = draft_id
         ctx.update({"img_keyword": keyword, "img_pillar": pillar})
-        # The button only carries a position, so the offered files are recorded
-        # here; without this the chosen image cannot be identified afterwards
-        # and the same mockups keep coming back on the next article.
-        ctx["img_offered"] = [{"id": p["id"], "name": p["name"]}
-                              for p in picks[:len(media)]]
         services.db.set_step(user_id, "blog:imagefeedback", ctx)
     await msg.reply_text(
         "🖼 Matching mockups — which one for the article?\n\n"
@@ -920,18 +1130,59 @@ BATCH_SIZE = 3
 
 
 def proposals_text(proposals: list, pillar: str) -> str:
+    """All proposals in one message. Long outlines are shortened, never the
+    proposals themselves: a message over the limit is refused with its buttons."""
+    for points in (6, 4, 3, 2, 0):
+        text = _proposals_text(proposals, pillar, points)
+        if telegram_len(text) <= TELEGRAM_LIMIT - 60:
+            break
+    return text
+
+
+def _proposals_text(proposals: list, pillar: str, points: int) -> str:
     lines = [f"📋 *{md_escape(pillar)}* — {len(proposals)} proposals\n"]
     for n, p in enumerate(proposals, 1):
         lines.append(
             f"*{n}. {md_escape(p['title'])}*\n"
             f"🔑 {md_escape(p['keyword'])}\n"
             f"_{md_escape(p.get('value', ''))}_\n"
-            + "\n".join(f"  • {md_escape(o)}" for o in p.get("outline", [])[:6]))
+            + "\n".join(f"  • {md_escape(o)}"
+                        for o in p.get("outline", [])[:points]))
     # The buttons are not the only way in: a reviewer's first instinct is to
     # type what they want changed, and that used to reach nothing at all.
     lines.append("💬 _Or just write what you want changed — e.g. „vary the "
                  "topics more, don\'t explain the basics every time“._")
     return "\n\n".join(lines)
+
+
+def _pin_keywords(proposals: list, picks: list) -> list:
+    """Tie each proposal to the sheet keyword it was made for.
+
+    The model sometimes returns a keyword slightly reworded. Such an article
+    counted for a keyword that is not in the sheet, so the real one was offered
+    again and feedback on it ended in "Keyword no longer in the sheet".
+    """
+    names = [k.keyword for k in picks]
+    open_names = {n.lower(): n for n in names}
+    result = []
+    for p in proposals[:len(names)]:
+        result.append(dict(p, keyword=open_names.pop(
+            str(p.get("keyword", "")).strip().lower(), None)))
+    left = iter(open_names.values())
+    for p in result:
+        if p["keyword"] is None:
+            p["keyword"] = next(left)
+    return result
+
+
+async def _show_proposals(msg, services, user_id: int, batch_id: str,
+                          proposals: list, pillar: str):
+    _await_batch_feedback(services, user_id, batch_id)
+    await send_markdown(msg.reply_text, proposals_text(proposals, pillar),
+                        reply_markup=batch_keyboard(batch_id, len(proposals)))
+
+
+BATCH_CLOSED = "ℹ️ These proposals are no longer open."
 
 
 def batch_keyboard(batch_id: str, count: int) -> InlineKeyboardMarkup:
@@ -955,6 +1206,9 @@ async def _swap_proposal(update, context, batch_id, index, instruction: str,
         await msg.reply_text("⚠️ This batch no longer exists.",
                              reply_markup=blog_menu_keyboard())
         return
+    if batch["status"] != "proposed":
+        await msg.reply_text(BATCH_CLOSED, reply_markup=blog_menu_keyboard())
+        return
     proposals = batch["proposals"]
     guidance = "" if instruction.strip() in ("-", "—") else instruction.strip()
 
@@ -967,13 +1221,15 @@ async def _swap_proposal(update, context, batch_id, index, instruction: str,
         ranked = services.keywords.ranked(
             batch["pillar"], services.db.keyword_use_counts(), exclude=chosen)
         if not ranked:
-            await msg.reply_text("⚠️ No further keyword available.",
-                                 reply_markup=blog_menu_keyboard())
+            await msg.reply_text("⚠️ This pillar has no further keyword.")
+            await _show_proposals(msg, services, user_id, batch_id, proposals,
+                                  batch["pillar"])
             return
         picks = ranked[:1]
     if picks[0] is None:
-        await msg.reply_text("⚠️ Keyword no longer in the sheet.",
-                             reply_markup=blog_menu_keyboard())
+        await msg.reply_text("⚠️ This keyword is no longer in the sheet.")
+        await _show_proposals(msg, services, user_id, batch_id, proposals,
+                              batch["pillar"])
         return
 
     pool = _supporting_pool(services, batch["pillar"],
@@ -990,26 +1246,24 @@ async def _swap_proposal(update, context, batch_id, index, instruction: str,
                 published=await _published_titles(services),
                 brief=_brief(services),
                 supporting_pool=pool)
-        await spinner.done(f"✅ Proposal #{index + 1} replaced.")
+        await spinner.done(f"✅ Proposal #{index + 1} replaced." if new else
+                           "❌ No new proposal returned — the old one stays.")
     except ClaudeError as e:
         await spinner.done(f"❌ Claude error: {e}")
-        return
+        new = []            # the proposals below still stand; show them again
     if new:
+        new = _pin_keywords(new, picks)
         proposals[index] = new[0]
         # The others keep theirs; only the new one is fitted around them.
         others = {s_kw.lower() for n, p in enumerate(proposals) if n != index
                   for s_kw in p.get("supporting_keywords", [])}
         settle_supporting([new[0]], [p for p in pool if p.lower() not in others]
                           or pool)
-        import json as _json
-        services.db.update_batch(batch_id, proposals_json=_json.dumps(proposals))
+        services.db.update_batch(batch_id, proposals_json=json.dumps(proposals))
         services.db.log_audit(user_id, "proposal_replaced", batch_id, "ok",
                               guidance[:200] or "next keyword")
-    _await_batch_feedback(services, user_id, batch_id)
-    await msg.reply_text(
-        proposals_text(proposals, batch["pillar"]),
-        reply_markup=batch_keyboard(batch_id, len(proposals)),
-        parse_mode="Markdown")
+    await _show_proposals(msg, services, user_id, batch_id, proposals,
+                          batch["pillar"])
 
 
 async def _redo_proposals(update, context, batch_id, instruction: str,
@@ -1021,6 +1275,9 @@ async def _redo_proposals(update, context, batch_id, instruction: str,
     if batch is None:
         await msg.reply_text("⚠️ This batch no longer exists.",
                              reply_markup=blog_menu_keyboard())
+        return
+    if batch["status"] != "proposed":
+        await msg.reply_text(BATCH_CLOSED, reply_markup=blog_menu_keyboard())
         return
     old = batch["proposals"]
     picks = [k for k in (_keyword_for(services, batch["pillar"], p["keyword"])
@@ -1046,39 +1303,27 @@ async def _redo_proposals(update, context, batch_id, instruction: str,
         await spinner.done("✅ New proposals ready.")
     except ClaudeError as e:
         await spinner.done(f"❌ Claude error: {e}")
-        return
+        new = None
     if not new:
-        await msg.reply_text("❌ No proposals returned — please try again.")
+        if new is not None:
+            await msg.reply_text("❌ No proposals returned — please try again.")
+        # Still open: without this the next typed message reached nothing.
+        _await_batch_feedback(services, user_id, batch_id)
         return
+    new = _pin_keywords(new, picks)
     settle_supporting(new, pool)
-    import json as _json
-    services.db.update_batch(batch_id, proposals_json=_json.dumps(new))
+    services.db.update_batch(batch_id, proposals_json=json.dumps(new))
     services.db.log_audit(user_id, "batch_reproposed", batch_id, "ok",
                           instruction[:200])
 
     # Feedback on topic choice is a lasting preference, exactly like feedback on
     # a finished article: the reviewer should not have to repeat it every week.
-    if services.rules is not None:
-        try:
-            verdict = await classify_feedback(services.claude, instruction)
-            if verdict.get("is_general_rule") and verdict.get("rule_text"):
-                rule_en = verdict.get("rule_text_en") or ""
-                services.rules.add(verdict["rule_text"], source=instruction[:120],
-                                   text_en=rule_en)
-                services.db.log_audit(user_id, "rule_added", "-", "ok",
-                                      (rule_en or verdict["rule_text"])[:200])
-                await msg.reply_text(
-                    "📌 Saved as a permanent rule for future batches:\n"
-                    f"„{md_escape(rule_en or verdict['rule_text'])}“\n\n"
-                    "Use /rules to review or remove it.",
-                    parse_mode="Markdown")
-        except ClaudeError:
-            pass
-    _await_batch_feedback(services, user_id, batch_id)
-    await msg.reply_text(
-        proposals_text(new, batch["pillar"]),
-        reply_markup=batch_keyboard(batch_id, len(new)),
-        parse_mode="Markdown")
+    rule = await _learn_rule(services, user_id, instruction)
+    if rule:
+        await msg.reply_text(
+            "📌 Saved as a permanent rule for future batches:\n"
+            f"„{rule['en'] or rule['de']}“\n\nUse /rules to review or remove it.")
+    await _show_proposals(msg, services, user_id, batch_id, new, batch["pillar"])
 
 
 async def notify_team(context, services, actor_id: int, text: str):
@@ -1098,8 +1343,9 @@ async def notify_team(context, services, actor_id: int, text: str):
         if not services.db.has_started(uid):
             continue
         try:
-            await context.bot.send_message(uid, text, parse_mode="Markdown",
-                                           disable_web_page_preview=True)
+            await send_markdown(
+                lambda t, to=uid, **kw: context.bot.send_message(to, t, **kw),
+                text, disable_web_page_preview=True)
         except Exception as e:
             logger.warning("Could not notify %s: %s", uid, e)
 
@@ -1194,16 +1440,14 @@ async def _start_batch(update, context, user_id: int, pillar: str = None):
     if not proposals:
         await spinner.done("❌ No proposals returned — please try again.")
         return
+    proposals = _pin_keywords(proposals, picks)
     settle_supporting(proposals, pool)
     await spinner.done(f"✅ {len(proposals)} proposals ready.")
 
     batch_id = services.db.create_batch(user_id, pillar, proposals)
     services.db.log_audit(user_id, "batch_proposed", pillar, "ok",
                           f"{len(proposals)} proposals")
-    _await_batch_feedback(services, user_id, batch_id)
-    await status.edit_text(proposals_text(proposals, pillar),
-                           reply_markup=batch_keyboard(batch_id, len(proposals)),
-                           parse_mode="Markdown")
+    await _show_proposals(msg, services, user_id, batch_id, proposals, pillar)
 
 
 async def _run_next_in_batch(update, context, batch_id: str, user_id: int):
@@ -1211,10 +1455,21 @@ async def _run_next_in_batch(update, context, batch_id: str, user_id: int):
     the operator should never have two drafts awaiting review."""
     services = context.bot_data["services"]
     batch = services.db.get_batch(batch_id)
-    if batch is None:
+    if batch is None or batch["status"] not in ("proposed", "running"):
+        await update.effective_message.reply_text(
+            "ℹ️ This batch is no longer open.", reply_markup=blog_menu_keyboard())
         return
     proposals = batch["proposals"]
     index = batch["current_index"]
+
+    waiting = services.db.batch_draft(batch_id, index)
+    if waiting:
+        # Already written: a second tap must not pay for the same article twice.
+        await update.effective_message.reply_text(
+            f"📄 Article {index + 1}/{len(proposals)} is written and waiting for "
+            "your review:")
+        await _send_preview(update.effective_message, services, waiting)
+        return
 
     if index >= len(proposals):
         services.db.update_batch(batch_id, status="done")
@@ -1225,12 +1480,51 @@ async def _run_next_in_batch(update, context, batch_id: str, user_id: int):
 
     proposal = proposals[index]
     kw = _KeywordLike(proposal["keyword"])
-    await update.effective_message.reply_text(
-        f"✍️ Article {index + 1}/{len(proposals)}: *{md_escape(proposal['title'])}*",
-        parse_mode="Markdown")
     services.db.update_batch(batch_id, status="running")
+    await send_markdown(
+        update.effective_message.reply_text,
+        f"✍️ Article {index + 1}/{len(proposals)}: *{md_escape(proposal['title'])}*")
     await _write_from_keyword(update, context, batch["pillar"], kw, user_id,
-                              proposal=proposal, batch_id=batch_id)
+                              proposal=proposal, batch_id=batch_id,
+                              batch_index=index)
+
+
+def _finish_batch_step(services, user_id: int, draft: dict):
+    """Step a batch past this draft; returns its id if the batch goes on.
+
+    Goes by the batch stored with the draft. Drafts from before that fall back
+    to the session, and only if it is still about the same article — otherwise
+    publishing an old draft would skip the one under review.
+    """
+    batch_id, index = draft.get("batch_id"), draft.get("batch_index")
+    if not batch_id:
+        ctx = services.db.get_session(user_id)["context"]
+        if ctx.get("keyword") != draft.get("image_keyword"):
+            return None
+        batch_id, index = ctx.get("batch_id"), None
+    batch = services.db.get_batch(batch_id) if batch_id else None
+    if batch is None or batch["status"] != "running":
+        return None
+    if index is not None and index != batch["current_index"]:
+        return None
+    services.db.update_batch(batch_id, current_index=batch["current_index"] + 1)
+    return batch_id
+
+
+def open_batch_text(batch: dict) -> str:
+    total = len(batch["proposals"])
+    return (f"⏸ You still have an open batch („{batch['pillar']}“, article "
+            f"{min(batch['current_index'] + 1, total)} of {total}).")
+
+
+def open_batch_keyboard(batch_id: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("▶️ Continue it",
+                              callback_data=f"blog:bresume:{batch_id}")],
+        [InlineKeyboardButton("🆕 Close it and start a new one",
+                              callback_data="blog:batchnew")],
+        [InlineKeyboardButton("⬅️ Back", callback_data="blog:menu")],
+    ])
 
 
 async def scheduled_batch(context, user_id: int):
@@ -1240,8 +1534,16 @@ async def scheduled_batch(context, user_id: int):
     services = context.bot_data["services"]
     if not services.keywords:
         return
-    if services.db.active_batch(user_id):
-        logger.info("Skipping weekly batch for %s — one is still open", user_id)
+    running = services.db.running_batch(user_id)
+    if running:
+        # Skipping without a word looked like a broken bot for weeks. Proposals
+        # nobody approved do not count: the new ones simply replace them.
+        logger.info("Weekly batch for %s: one is still open, reminding", user_id)
+        services.db.log_audit(user_id, "weekly_batch", running["id"], "skipped",
+                              "a batch is still open — reminded")
+        await context.bot.send_message(
+            user_id, "🗓 Weekly batch\n\n" + open_batch_text(running),
+            reply_markup=open_batch_keyboard(running["id"]))
         return
 
     pillar = _next_pillar(services)
@@ -1298,13 +1600,65 @@ async def answer_quietly(query, *args, **kwargs):
 
 
 
+# Buttons that start minutes of paid work or change the store. Taps queue up
+# while the bot is busy, so an impatient second tap runs right after the first
+# one finishes — and used to write a second article nobody asked for.
+ONE_SHOT = {"batch", "batchnew", "bstart", "bretry", "bskip", "bresume", "writekw",
+            "pub", "pubanyway", "docnotes", "regen", "discardok", "confdel"}
+REPEAT_WINDOW = 2.0         # seconds after the first run ended
+
+
+def _tap_key(update):
+    query = update.callback_query
+    message_id = getattr(getattr(query, "message", None), "message_id", None)
+    return (update.effective_user.id, message_id, query.data) if message_id else None
+
+
+def _is_queued_repeat(update, context) -> bool:
+    done_at = context.bot_data.get("_handled_taps", {}).get(_tap_key(update))
+    return done_at is not None and time.monotonic() - done_at < REPEAT_WINDOW
+
+
+def _remember_tap(update, context):
+    now, key = time.monotonic(), _tap_key(update)
+    taps = context.bot_data.setdefault("_handled_taps", {})
+    for old in [k for k, at in taps.items() if now - at > REPEAT_WINDOW]:
+        del taps[old]
+    if key:
+        taps[key] = now
+
+
 @authorized
 async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    action, _ = parse_cb(query.data)
+    await answer_quietly(query)
+    if action in ONE_SHOT and _is_queued_repeat(update, context):
+        logger.info("Ignoring a repeated tap on %s", query.data)
+        return
+    if update.effective_message is None:
+        # Telegram no longer lets the bot touch this message (too old/deleted).
+        services = context.bot_data["services"]
+        running = services.db.running_batch(update.effective_user.id)
+        await context.bot.send_message(
+            update.effective_user.id,
+            "⌛ That message is too old for its buttons to work."
+            + ("\n\n" + open_batch_text(running) if running else ""),
+            reply_markup=open_batch_keyboard(running["id"]) if running
+            else blog_menu_keyboard())
+        return
+    await _handle_callback(update, context)
+    # Only after success: a tap that failed may be repeated at once.
+    if action in ONE_SHOT:
+        _remember_tap(update, context)
+
+
+async def _handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     services = context.bot_data["services"]
     query = update.callback_query
+    msg = update.effective_message
     user_id = update.effective_user.id
     action, arg = parse_cb(query.data)
-    await answer_quietly(query)
 
     if action == "menu":
         services.db.set_step(user_id, None, {})
@@ -1313,8 +1667,27 @@ async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     if action == "batch":
+        running = services.db.running_batch(user_id)
+        if running:
+            await query.edit_message_text(
+                open_batch_text(running),
+                reply_markup=open_batch_keyboard(running["id"]))
+            return
         await query.edit_message_text("▶️ Starting weekly batch …")
         await _start_batch(update, context, user_id)
+        return
+
+    if action == "batchnew":
+        # Articles already written stay reviewable; only the rest is dropped.
+        services.db.close_running_batches(user_id)
+        services.db.log_audit(user_id, "batch_cancelled", "-", "ok",
+                              "closed to start a new one")
+        await query.edit_message_text("▶️ Starting a new batch …")
+        await _start_batch(update, context, user_id)
+        return
+
+    if action == "bresume":
+        await _run_next_in_batch(update, context, arg, user_id)
         return
 
     if action == "bstart":
@@ -1323,6 +1696,11 @@ async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await query.edit_message_text("⚠️ This batch no longer exists.",
                                           reply_markup=blog_menu_keyboard())
             return
+        if batch["status"] != "proposed":
+            await query.edit_message_text(BATCH_CLOSED,
+                                          reply_markup=blog_menu_keyboard())
+            return
+        services.db.update_batch(arg, status="running")
         services.db.log_audit(user_id, "batch_approved", arg, "ok", "")
         await notify_team(
             context, services, user_id,
@@ -1339,10 +1717,15 @@ async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     if action in ("bretry", "bskip"):
+        arg, _, at = (arg or "").partition(":")
         batch = services.db.get_batch(arg)
-        if batch is None:
-            await query.edit_message_text("⚠️ This batch no longer exists.",
+        if batch is None or batch["status"] != "running":
+            await query.edit_message_text("ℹ️ This batch is no longer open.",
                                           reply_markup=blog_menu_keyboard())
+            return
+        if at.isdigit() and int(at) != batch["current_index"]:
+            await query.edit_message_text("ℹ️ The batch has already moved on from "
+                                          "this article.")
             return
         if action == "bskip":
             # current_index still points at the failed article, so stepping past
@@ -1362,31 +1745,36 @@ async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if action == "bswap":
         parts = (arg or "").split(":")
         batch = services.db.get_batch(parts[0]) if parts else None
-        if batch is None or len(parts) < 2:
-            await query.edit_message_text("⚠️ This batch no longer exists.",
+        if batch is None or len(parts) < 2 or batch["status"] != "proposed":
+            await query.edit_message_text(BATCH_CLOSED,
                                           reply_markup=blog_menu_keyboard())
             return
         n = int(parts[1]) - 1
         proposals = batch["proposals"]
         if not (0 <= n < len(proposals)):
-            await query.answer("No such proposal", show_alert=True)
+            await msg.reply_text("⚠️ There is no such proposal.")
             return
         # Ask what should change first. Regenerating blindly returned a proposal
         # just like the last one, because nothing told the model what was wrong.
         ctx = services.db.get_session(user_id)["context"]
         ctx.update({"batch_id": parts[0], "swap_index": n})
         services.db.set_step(user_id, "blog:swaphint", ctx)
-        await query.edit_message_text(
+        await send_markdown(
+            query.edit_message_text,
             f"🔄 *Replacing #{n + 1}* — {md_escape(proposals[n]['title'])}\n\n"
             "What should be different? Write it in your own words, for example:\n"
             "• _more about design and choosing a motif_\n"
             "• _do not explain the basics again_\n"
             "• _focus on small offices_\n\n"
-            "Or send *-* to just take the next keyword.",
-            parse_mode="Markdown")
+            "Or send *-* to just take the next keyword.")
         return
 
     if action == "bcancel":
+        batch = services.db.get_batch(arg)
+        if batch is None or batch["status"] != "proposed":
+            await query.edit_message_text(BATCH_CLOSED,
+                                          reply_markup=blog_menu_keyboard())
+            return
         services.db.update_batch(arg, status="cancelled")
         services.db.log_audit(user_id, "batch_cancelled", arg, "ok", "")
         services.db.set_step(user_id, None, {})
@@ -1407,8 +1795,11 @@ async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
             # library has only eight office mockups, and without this every
             # article was handed the same three.
             chosen = None
-            offered = services.db.get_session(user_id)["context"].get(
-                "img_offered") or []
+            offered = json.loads(draft.get("images_json") or "[]")
+            if not offered:         # offered before this was kept per draft
+                ctx = services.db.get_session(user_id)["context"]
+                if ctx.get("draft_id") == draft["id"]:
+                    offered = ctx.get("img_offered") or []
             try:
                 chosen = offered[int(parts[1]) - 1] if len(parts) > 1 else None
             except (ValueError, IndexError):
@@ -1446,6 +1837,11 @@ async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
                                          services.db.keyword_use_counts()))
         return
 
+    if action in ("pillar", "skipkw", "writekw") and not services.keywords:
+        await query.edit_message_text("⚠️ Keyword sheet not available.",
+                                      reply_markup=blog_menu_keyboard())
+        return
+
     if action == "pillar":
         ctx = services.db.get_session(user_id)["context"]
         ctx["kw_offset"] = 0
@@ -1462,8 +1858,9 @@ async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     if action == "writekw":
-        pillar_index = int(arg)
-        pillar = services.keywords.pillars[pillar_index]
+        pillar = await _pillar_at(query, services, arg)
+        if pillar is None:
+            return
         ctx = services.db.get_session(user_id)["context"]
         offset = int(ctx.get("kw_offset", 0))
         ranked = services.keywords.ranked(pillar, services.db.keyword_use_counts())
@@ -1564,263 +1961,354 @@ async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
                                       reply_markup=blog_menu_keyboard())
         return
 
-    # --- draft actions: arg is the draft id ---
+    await _draft_action(update, context, services, action, arg, user_id)
+
+
+DRAFT_ACTIONS = ("pub", "pubanyway", "docnotes", "regen", "title", "editdraft",
+                 "discard", "discardok", "keepdraft")
+
+
+async def _draft_action(update, context, services, action: str, arg: str,
+                        user_id: int):
+    """Buttons under an article preview; arg is the draft id.
+
+    Problems are answered with a new message: replacing the preview would take
+    away the very buttons needed to try again.
+    """
+    if action not in DRAFT_ACTIONS:
+        return
+    query = update.callback_query
+    msg = update.effective_message
     draft = services.db.get_draft(arg) if arg else None
-    if action in ("pub", "regen", "title", "editdraft", "discard"):
-        needs_gid = action in ("regen", "title", "discard")
-        if draft is None or (needs_gid and services.config.shopify_enabled
-                             and not draft.get("shopify_article_gid")):
-            await query.edit_message_text("⚠️ This draft no longer exists.",
-                                          reply_markup=blog_menu_keyboard())
-            return
-        gid = draft.get("shopify_article_gid")
-
-    if action == "pub":
-        # A second tap (or a tap after an error message) must not publish,
-        # notify the team and advance the batch all over again.
-        if draft.get("status") == "published":
-            await query.edit_message_text(
-                f"✅ Already published: *{md_escape(chosen_title(draft))}*",
-                parse_mode="Markdown")
-            return
-        # The article was only a Google Doc until now — create it in Shopify,
-        # then publish, so nothing reaches the store before approval.
-        if not gid and services.config.shopify_enabled:
-            try:
-                article = await services.shopify.create_article(
-                    services.config.blog_id, chosen_title(draft),
-                    draft["body_html"], draft["summary"], draft["tags"],
-                    services.config.author_name)
-                gid = article["id"]
-                services.db.update_draft(arg, shopify_article_gid=gid)
-                services.db.log_audit(user_id, "article_create", gid, "ok",
-                                      f"on approval, draft {arg}")
-            except ShopifyError as e:
-                services.db.log_audit(user_id, "article_create", "-", "error", str(e))
-                await query.edit_message_text(f"❌ Shopify error: {e}")
-                return
-        if not gid:
-            services.db.log_audit(user_id, "publish", "-", "skipped", "Shopify off")
-            await update.effective_message.reply_text(
-                "📦 Shopify integration will be ready soon — this article will "
-                "be published to the store then. For now it stays saved as a "
-                "local draft.")
-            return
-        try:
-            title = chosen_title(draft)
-            if title != draft["title_a"]:
-                await services.shopify.update_article(gid, {"title": title})
-            article = await services.shopify.publish_article(gid)
-        except ShopifyError as e:
-            services.db.log_audit(user_id, "publish", gid, "error", str(e))
-            await query.edit_message_text(f"❌ Shopify error: {e}")
-            return
-        services.db.update_draft(arg, status="published")
-        services.db.log_audit(user_id, "publish", gid, "ok", article["handle"])
-
-        # The Drive folder mirrors the review state: an approved article leaves
-        # Blog/Draft so what is left there is exactly what still needs review.
-        doc_file_id = draft.get("doc_file_id")
-        if services.docs is not None and doc_file_id:
-            try:
-                services.docs.move_to_approved(doc_file_id)
-                services.db.log_audit(user_id, "doc_approved", doc_file_id, "ok",
-                                      "moved to Blog/Approved")
-            except Exception as e:
-                logger.warning("Could not move doc to Approved: %s", e)
-                services.db.log_audit(user_id, "doc_approved", doc_file_id,
-                                      "error", str(e)[:200])
-
-        # The keywords were spent when the draft was written; the sheet now
-        # shows the article as published (and under its chosen title).
-        await _sync_keyword_marks(services, services.db.keywords_of_draft(arg),
-                                  user_id)
-        try:
-            blog_handle, _ = await services.shopify.list_articles(
-                services.config.blog_id, first=1)
-            live = services.shopify.live_url(blog_handle, article["handle"])
-        except ShopifyError:
-            live = services.shopify.admin_url(gid)
-        await query.edit_message_text(
-            f"✅ Published: *{md_escape(chosen_title(draft))}*\n{live}",
-            parse_mode="Markdown")
-        await notify_team(
-            context, services, user_id,
-            f"📢 *{md_escape(_actor_name(update))}* published "
-            f"„{md_escape(chosen_title(draft))}“\n{live}")
-
-        # Now the text is settled, offer the mockups. Showing them beside the
-        # draft split the reviewer's attention between two decisions, and a
-        # rejected article made its images moot.
-        await _offer_images(query.message, services, arg,
-                            draft.get("image_keyword") or "",
-                            draft.get("image_pillar") or "", user_id)
-
-        # Sequential batch: the next article starts only now, so the operator
-        # never has two drafts waiting at once.
-        ctx = services.db.get_session(user_id)["context"]
-        batch_id = ctx.get("batch_id")
-        if batch_id:
-            batch = services.db.get_batch(batch_id)
-            if batch and batch["status"] == "running":
-                services.db.update_batch(batch_id,
-                                         current_index=batch["current_index"] + 1)
-                await _run_next_in_batch(update, context, batch_id, user_id)
-
-    elif action == "docnotes":
-        if services.docs is None or not draft.get("doc_file_id"):
-            await query.answer("No Google Doc for this draft", show_alert=True)
-            return
-        status = await query.message.reply_text("💬 Reading your comments …")
-        # Measured on a live run: reading the comments then rewriting a
-        # 1,300-word article against them took over two minutes. The old
-        # one-minute estimate made a normal wait look like a hang.
-        spinner = Progress(status, "💬 Applying your comments", eta_seconds=180)
-        try:
-            found = services.docs.review_notes(draft["doc_file_id"])
-        except Exception as e:
-            logger.warning("Could not read review notes: %s", e)
-            await spinner.done(f"❌ Could not read the document: {e}")
-            return
-        # Applied comments stay open in the Doc. Without this every press
-        # re-applied all of them (10, then 16, then 20 on one article).
-        applied = services.db.applied_notes(draft["doc_file_id"])
-        notes = [n for n in found if n.get("key") not in applied]
-        if not notes:
-            if found:
-                text = (f"✅ All {len(found)} comment(s) in the Doc were already "
-                        "applied.\nAdd a new comment, or reply to an old one, "
-                        "and press the button again.")
-            else:
-                text = ("📄 Google has no comments saved in this Doc.\n\n"
-                        "• Open it with the button below and check that your "
-                        "comments are there.\n"
-                        "• A comment is saved only after you press "
-                        "“Comment” / the send arrow.\n"
-                        "• Use the Google Docs app or a browser where you are "
-                        "signed in.\n\n"
-                        "Highlighting a passage also works. Resolved comments "
-                        "are skipped.")
-            link = draft.get("doc_url")
-            await spinner.done(text, reply_markup=InlineKeyboardMarkup(
-                [[InlineKeyboardButton("📄 Open the Google Doc", url=link)]])
-                if link else None)
-            return
-        try:
-            async with spinner:
-                new_body = await services.claude.apply_review_notes(
-                    draft["body_html"], notes)
-            await spinner.done(f"✅ Applied {len(notes)} comment(s).")
-        except ClaudeError as e:
-            await spinner.done(f"❌ Claude error: {e}")
-            return
-        services.db.update_draft(arg, body_html=new_body)
-        services.db.mark_notes_applied(
-            draft["doc_file_id"], [n["key"] for n in notes if n.get("key")])
-        services.db.log_audit(user_id, "doc_notes_applied", arg, "ok",
-                              f"{len(notes)} notes")
-        from bot import style_check
-
-        # The Doc is the reviewer's copy: leave it showing the corrected text,
-        # or the next round would be reviewed against the old version.
-        findings = style_check.check(new_body, "", draft["summary"] or "")
-        try:
-            services.docs.update_draft(draft["doc_file_id"],
-                                       chosen_title(draft), new_body,
-                                       draft["summary"] or "", findings)
-        except Exception as e:
-            logger.warning("Could not update the Doc: %s", e)
-
-        # A comment is review feedback like any other: remember what should hold
-        # for every future article, so the same note is not needed twice.
-        for note in notes:
-            text = (note.get("note") or "").strip()
-            if not text or services.rules is None:
-                continue
-            try:
-                verdict = await classify_feedback(services.claude, text)
-                if verdict.get("is_general_rule") and verdict.get("rule_text"):
-                    rule_en = verdict.get("rule_text_en") or ""
-                    services.rules.add(verdict["rule_text"], source=text[:120],
-                                       text_en=rule_en)
-                    services.db.log_audit(user_id, "rule_added", "-", "ok",
-                                          (rule_en or verdict["rule_text"])[:200])
-                    await query.message.reply_text(
-                        "📌 Saved as a permanent rule:\n"
-                        f"„{md_escape(rule_en or verdict['rule_text'])}“",
-                        parse_mode="Markdown")
-            except ClaudeError:
-                pass
-
-        draft = services.db.get_draft(arg)
-        await send_markdown(
-            query.message.reply_text, preview_text(draft, draft.get("doc_url"), findings),
-            reply_markup=preview_keyboard(arg, url=draft.get("doc_url")),
-            disable_web_page_preview=True)
+    if draft is None:
+        await query.edit_message_text("⚠️ This draft no longer exists.",
+                                      reply_markup=blog_menu_keyboard())
+        return
+    if draft.get("status") == "published":
+        # Older previews keep their buttons. "Discard" on one of them deleted
+        # the live article with a single tap.
+        if action in ("pub", "pubanyway"):
+            await send_markdown(
+                query.edit_message_text,
+                f"✅ Already published: *{md_escape(chosen_title(draft))}*")
+        else:
+            await msg.reply_text(ALREADY_LIVE)
         return
 
+    if action in ("pub", "pubanyway"):
+        await _publish(update, context, services, draft, user_id,
+                       read_doc=action == "pub")
+    elif action == "docnotes":
+        await _apply_doc_notes(update, services, draft, user_id)
     elif action == "regen":
-        session = services.db.get_session(user_id)
-        answers = session["context"]
-        if not answers.get("topic"):
-            await query.edit_message_text(
-                "⚠️ Original inputs are missing — please start over.",
-                reply_markup=blog_menu_keyboard())
-            return
-        if gid:
-            try:
-                await services.shopify.delete_article(gid)
-            except ShopifyError as e:
-                services.db.log_audit(user_id, "regen", gid, "error", str(e))
-                await query.edit_message_text(f"❌ Shopify error: {e}")
-                return
-        services.db.delete_draft(arg)
-        services.db.log_audit(user_id, "regen", gid or "-", "ok", "old draft deleted")
-        await query.edit_message_text("🔄 Old draft deleted.")
-        await _create_and_preview(update, context, answers, user_id)
-
+        await _regenerate(update, context, services, draft, user_id)
     elif action == "title":
-        new_choice = "b" if draft["chosen_title"] == "a" else "a"
-        services.db.update_draft(arg, chosen_title=new_choice)
-        draft = services.db.get_draft(arg)
-        if gid:
-            try:
-                await services.shopify.update_article(gid, {"title": chosen_title(draft)})
-            except ShopifyError as e:
-                await query.edit_message_text(f"❌ Shopify error: {e}")
-                return
-        services.db.log_audit(user_id, "title_toggle", gid or "-", "ok", new_choice)
-        # Until approval the article lives only in its Google Doc.
-        link = draft.get("doc_url") or (services.shopify.admin_url(gid) if gid else None)
-        await send_markdown(
-            query.edit_message_text, preview_text(draft, link, []),
-            reply_markup=preview_keyboard(arg, url=link),
-            disable_web_page_preview=True)
-
+        await _toggle_title(update, services, draft, user_id)
     elif action == "editdraft":
-        session = services.db.get_session(user_id)
-        ctx = session["context"]
+        ctx = services.db.get_session(user_id)["context"]
         ctx["draft_id"] = arg
         services.db.set_step(user_id, "blog:editdraft", ctx)
-        await query.edit_message_text(
-            "✏️ What should Claude change? (free-form instruction)")
-
+        await msg.reply_text(
+            "✏️ What should Claude change? Write it as a message.")
     elif action == "discard":
-        if gid:
-            try:
-                await services.shopify.delete_article(gid)
-            except ShopifyError as e:
-                services.db.log_audit(user_id, "discard", gid, "error", str(e))
-                await query.edit_message_text(f"❌ Shopify error: {e}")
-                return
-        released = services.db.keywords_of_draft(arg)
-        services.db.delete_draft(arg)       # gives its keywords back
-        services.db.log_audit(user_id, "discard", gid or "-", "ok",
-                              f"keywords released: {', '.join(released)}"[:200]
-                              if released else "")
-        await _sync_keyword_marks(services, released, user_id)
-        await query.edit_message_text("🗑 Draft discarded.",
-                                      reply_markup=blog_menu_keyboard())
+        await send_markdown(
+            msg.reply_text,
+            f"🗑 Really discard *{md_escape(chosen_title(draft))}*?\n"
+            "The article is deleted from the bot and its keywords become free "
+            "again. The Google Doc stays in Drive.",
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("🗑 Yes, discard it",
+                                      callback_data=f"blog:discardok:{arg}")],
+                [InlineKeyboardButton("⬅️ Keep it",
+                                      callback_data=f"blog:keepdraft:{arg}")]]))
+    elif action == "keepdraft":
+        await query.edit_message_text("👍 Kept. The article is still waiting for "
+                                      "your review above.")
+    elif action == "discardok":
+        await _discard(update, context, services, draft, user_id)
+
+
+async def _publish(update, context, services, draft: dict, user_id: int,
+                   read_doc: bool = True):
+    query, msg = update.callback_query, update.effective_message
+    draft_id = draft["id"]
+    if not services.config.shopify_enabled and not draft.get("shopify_article_gid"):
+        services.db.log_audit(user_id, "publish", "-", "skipped", "Shopify off")
+        await msg.reply_text(
+            "📦 Shopify integration will be ready soon — this article will "
+            "be published to the store then. For now it stays saved as a "
+            "local draft.")
+        return
+    if read_doc:
+        problem = await _pull_doc_edits(msg, services, draft, user_id)
+        if problem:
+            rows = [[InlineKeyboardButton("✅ Try again",
+                                          callback_data=f"blog:pub:{draft_id}")],
+                    [InlineKeyboardButton(
+                        "⚠️ Publish without the Doc's edits",
+                        callback_data=f"blog:pubanyway:{draft_id}")]]
+            if draft.get("doc_url"):
+                rows.insert(0, [InlineKeyboardButton("📄 Open the Google Doc",
+                                                     url=draft["doc_url"])])
+            await msg.reply_text(
+                f"⚠️ Not published yet: {problem}. If you corrected the text in "
+                "the Google Doc, those corrections would be missing online.",
+                reply_markup=InlineKeyboardMarkup(rows))
+            return
+        draft = services.db.get_draft(draft_id)
+
+    # The article was only a Google Doc until now — create it in Shopify,
+    # then publish, so nothing reaches the store before approval.
+    gid = draft.get("shopify_article_gid")
+    title = chosen_title(draft)
+    try:
+        if not gid:
+            article = await services.shopify.create_article(
+                services.config.blog_id, title, draft["body_html"],
+                draft["summary"], draft["tags"], services.config.author_name)
+            gid = article["id"]
+            services.db.update_draft(draft_id, shopify_article_gid=gid)
+            services.db.log_audit(user_id, "article_create", gid, "ok",
+                                  f"on approval, draft {draft_id}")
+        elif draft.get("doc_file_id"):
+            # An earlier attempt created it and then failed: bring it up to date.
+            await services.shopify.update_article(
+                gid, {"title": title, "body": draft["body_html"],
+                      "summary": draft["summary"] or ""})
+        elif title != draft["title_a"]:
+            await services.shopify.update_article(gid, {"title": title})
+        article = await services.shopify.publish_article(gid)
+    except ShopifyError as e:
+        services.db.log_audit(user_id, "publish", gid or "-", "error", str(e))
+        await msg.reply_text(f"❌ Shopify error: {e}\n\nThe article is safe. Press "
+                             "✅ Publish again in a minute.")
+        return
+    services.db.update_draft(draft_id, status="published")
+    services.db.log_audit(user_id, "publish", gid, "ok", article["handle"])
+    # First of all, before anything that can fail: the batch has moved on.
+    batch_id = _finish_batch_step(services, user_id, draft)
+
+    # The Drive folder mirrors the review state: an approved article leaves
+    # Blog/Draft so what is left there is exactly what still needs review.
+    doc_file_id = draft.get("doc_file_id")
+    if services.docs is not None and doc_file_id:
+        try:
+            await asyncio.to_thread(services.docs.move_to_approved, doc_file_id)
+            services.db.log_audit(user_id, "doc_approved", doc_file_id, "ok",
+                                  "moved to Blog/Approved")
+        except Exception as e:
+            logger.warning("Could not move doc to Approved: %s", e)
+            services.db.log_audit(user_id, "doc_approved", doc_file_id,
+                                  "error", str(e)[:200])
+
+    # The keywords were spent when the draft was written; the sheet now
+    # shows the article as published (and under its chosen title).
+    await _sync_keyword_marks(services, services.db.keywords_of_draft(draft_id),
+                              user_id)
+    try:
+        blog_handle, _ = await services.shopify.list_articles(
+            services.config.blog_id, first=1)
+        live = services.shopify.live_url(blog_handle, article["handle"])
+    except ShopifyError:
+        live = services.shopify.admin_url(gid)
+    await send_markdown(query.edit_message_text,
+                        f"✅ Published: *{md_escape(title)}*\n{md_escape(live)}")
+    await notify_team(
+        context, services, user_id,
+        f"📢 *{md_escape(_actor_name(update))}* published "
+        f"„{md_escape(title)}“\n{md_escape(live)}")
+
+    # Now the text is settled, offer the mockups. Showing them beside the
+    # draft split the reviewer's attention between two decisions, and a
+    # rejected article made its images moot.
+    await _offer_images(msg, services, draft_id, draft.get("image_keyword") or "",
+                        draft.get("image_pillar") or "", user_id)
+
+    # Sequential batch: the next article starts only now, so the operator
+    # never has two drafts waiting at once.
+    if batch_id:
+        await _run_next_in_batch(update, context, batch_id, user_id)
+
+
+async def _apply_doc_notes(update, services, draft: dict, user_id: int):
+    """Rewrite the draft from the comments and highlights in its Google Doc."""
+    msg = update.effective_message
+    draft_id, file_id = draft["id"], draft.get("doc_file_id")
+    if services.docs is None or not file_id:
+        await msg.reply_text("ℹ️ There is no Google Doc for this draft. Use "
+                             "✏️ Edit to request changes.")
+        return
+    status = await msg.reply_text("💬 Reading your comments …")
+    # Measured on a live run: reading the comments then rewriting a
+    # 1,300-word article against them took over two minutes. The old
+    # one-minute estimate made a normal wait look like a hang.
+    spinner = Progress(status, "💬 Applying your comments", eta_seconds=180)
+    try:
+        found = await asyncio.to_thread(services.docs.review_notes, file_id)
+    except Exception as e:
+        logger.warning("Could not read review notes: %s", e)
+        await spinner.done("❌ Could not read the document. Please try again in "
+                           f"a minute. ({str(e)[:200]})")
+        return
+    # Corrections typed straight into the Doc come first: the rewrite below
+    # replaces the Doc's text and would erase them.
+    problem = await _pull_doc_edits(msg, services, draft, user_id)
+    if problem:
+        await spinner.done(f"❌ Nothing was changed: {problem}. Please try again "
+                           "in a minute.")
+        return
+    draft = services.db.get_draft(draft_id)
+
+    # Applied comments stay open in the Doc. Without this every press
+    # re-applied all of them (10, then 16, then 20 on one article).
+    applied = services.db.applied_notes(file_id)
+    notes = [n for n in found if n.get("key") not in applied]
+    if not notes:
+        if found:
+            text = (f"✅ All {len(found)} comment(s) in the Doc were already "
+                    "applied.\nAdd a new comment, or reply to an old one, "
+                    "and press the button again.")
+        else:
+            text = ("📄 Google has no comments saved in this Doc.\n\n"
+                    "• Open it with the button below and check that your "
+                    "comments are there.\n"
+                    "• A comment is saved only after you press "
+                    "“Comment” / the send arrow.\n"
+                    "• Use the Google Docs app or a browser where you are "
+                    "signed in.\n\n"
+                    "Highlighting a passage also works. Resolved comments "
+                    "are skipped. Text you corrected directly in the Doc is "
+                    "taken over when you publish.")
+        link = draft.get("doc_url")
+        await spinner.done(text, reply_markup=InlineKeyboardMarkup(
+            [[InlineKeyboardButton("📄 Open the Google Doc", url=link)]])
+            if link else None)
+        return
+    gid = draft.get("shopify_article_gid")
+    try:
+        async with spinner:
+            new_body = await services.claude.apply_review_notes(
+                draft["body_html"], notes)
+            if gid:
+                await services.shopify.update_article(gid, {"body": new_body})
+        await spinner.done(f"✅ Applied {len(notes)} comment(s).")
+    except (ClaudeError, ShopifyError) as e:
+        services.db.log_audit(user_id, "doc_notes_applied", draft_id, "error",
+                              str(e)[:200])
+        await spinner.done(f"❌ Nothing was changed: {e}")
+        return
+    services.db.update_draft(draft_id, body_html=new_body)
+    services.db.mark_notes_applied(
+        file_id, [n["key"] for n in notes if n.get("key")])
+    services.db.log_audit(user_id, "doc_notes_applied", draft_id, "ok",
+                          f"{len(notes)} notes")
+    from bot import style_check
+
+    # The Doc is the reviewer's copy: leave it showing the corrected text,
+    # or the next round would be reviewed against the old version.
+    draft = services.db.get_draft(draft_id)
+    findings = style_check.check(new_body, draft.get("image_keyword") or "",
+                                 draft["summary"] or "")
+    if not await _push_to_doc(services, draft, findings):
+        await msg.reply_text(DOC_NOT_UPDATED)
+
+    # A comment is review feedback like any other: remember what should hold
+    # for every future article, so the same note is not needed twice.
+    for note in notes:
+        rule = await _learn_rule(services, user_id, note.get("note") or "")
+        if rule:
+            await msg.reply_text("📌 Saved as a permanent rule:\n"
+                                 f"„{rule['en'] or rule['de']}“")
+    await _send_preview(msg, services, draft, findings)
+
+
+async def _remove_draft(services, draft: dict, user_id: int, action: str) -> bool:
+    """Delete a draft here and in Shopify, and free its keywords."""
+    gid = draft.get("shopify_article_gid")
+    if gid:
+        try:
+            await services.shopify.delete_article(gid)
+        except ShopifyError as e:
+            services.db.log_audit(user_id, action, gid, "error", str(e))
+            return False
+    released = services.db.keywords_of_draft(draft["id"])
+    services.db.delete_draft(draft["id"])       # gives its keywords back
+    services.db.log_audit(user_id, action, gid or draft["id"], "ok",
+                          f"keywords released: {', '.join(released)}"[:200]
+                          if released else "")
+    await _sync_keyword_marks(services, released, user_id)
+    return True
+
+
+async def _regenerate(update, context, services, draft: dict, user_id: int):
+    """Write a new version; the old one goes only once the new one exists."""
+    msg = update.effective_message
+    keyword = draft.get("image_keyword")
+    answers = services.db.get_session(user_id)["context"]
+    if not keyword and not answers.get("topic"):
+        await msg.reply_text(
+            "⚠️ The original inputs of this article are gone. Use ✏️ Edit to "
+            "change it, or start a new one.", reply_markup=blog_menu_keyboard())
+        return
+    await msg.reply_text("🔄 Writing a new version. The current one stays until "
+                         "the new one is ready.")
+    if keyword:
+        batch = services.db.get_batch(draft["batch_id"]) \
+            if draft.get("batch_id") else None
+        index = draft.get("batch_index")
+        plan = {}
+        if batch and index is not None and index < len(batch["proposals"]):
+            plan = batch["proposals"][index]
+        new_id = await _write_from_keyword(
+            update, context, draft.get("image_pillar") or "",
+            _KeywordLike(keyword), user_id,
+            proposal=dict(plan, supporting_keywords=services.db.
+                          supporting_of_draft(draft["id"])),
+            batch_id=draft.get("batch_id"), batch_index=index, replacing=True)
+    else:
+        new_id = await _create_and_preview(update, context, answers, user_id)
+    if not new_id:
+        await msg.reply_text("ℹ️ The current version is unchanged.")
+    elif not await _remove_draft(services, draft, user_id, "regen"):
+        await msg.reply_text("⚠️ The new version is ready, but the old one could "
+                             "not be deleted in Shopify. Please delete it there.")
+
+
+async def _toggle_title(update, services, draft: dict, user_id: int):
+    query, msg = update.callback_query, update.effective_message
+    gid = draft.get("shopify_article_gid")
+    new_choice = "b" if draft["chosen_title"] == "a" else "a"
+    if gid:
+        try:
+            await services.shopify.update_article(
+                gid, {"title": chosen_title(dict(draft, chosen_title=new_choice))})
+        except ShopifyError as e:
+            await msg.reply_text(f"❌ Shopify error: {e}")
+            return
+    services.db.update_draft(draft["id"], chosen_title=new_choice)
+    draft = services.db.get_draft(draft["id"])
+    services.db.log_audit(user_id, "title_toggle", gid or draft["id"], "ok",
+                          new_choice)
+    # Until approval the article lives only in its Google Doc.
+    link = draft.get("doc_url") or (services.shopify.admin_url(gid) if gid else None)
+    await send_markdown(
+        query.edit_message_text, preview_text(draft, link, []),
+        reply_markup=preview_keyboard(draft["id"], url=link,
+                                      has_doc=bool(draft.get("doc_file_id"))),
+        disable_web_page_preview=True)
+
+
+async def _discard(update, context, services, draft: dict, user_id: int):
+    query, msg = update.callback_query, update.effective_message
+    if not await _remove_draft(services, draft, user_id, "discard"):
+        await msg.reply_text("❌ Shopify did not delete the article. Please try "
+                             "again in a minute.")
+        return
+    batch_id = _finish_batch_step(services, user_id, draft)
+    await query.edit_message_text("🗑 Draft discarded.", reply_markup=None
+                                  if batch_id else blog_menu_keyboard())
+    if batch_id:        # discarding is a decision too: go on with the next one
+        await _run_next_in_batch(update, context, batch_id, user_id)
 
 
 async def show_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):

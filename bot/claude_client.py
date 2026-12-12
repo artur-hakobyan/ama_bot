@@ -2,6 +2,7 @@ import asyncio
 import json
 import logging
 import random
+import re
 
 from anthropic import AsyncAnthropic
 
@@ -153,14 +154,25 @@ class ClaudeClient:
                         system=system or SYSTEM_PROMPT,
                         messages=[{"role": "user", "content": prompt}],
                         **kwargs)
+                reason = getattr(resp, "stop_reason", None)
+                if reason == "refusal":
+                    raise EmptyResponseError(
+                        "Claude declined this request. Rephrase the instruction "
+                        "and try again.")
                 # Responses can lead with a thinking block; take the text block.
                 for block in resp.content:
                     if getattr(block, "type", None) == "text":
+                        if reason == "max_tokens":
+                            # Returned as is, a cut-off rewrite replaced the
+                            # article with its own first half.
+                            raise EmptyResponseError(
+                                f"the answer was cut off at {max_tokens} tokens, "
+                                "so nothing was changed. Try again, or ask for a "
+                                "smaller change.")
                         return block.text
                 # No text block: the budget went entirely on thinking. Name the
                 # cause — "no text block" sent the reader looking for a network
                 # fault that was not there.
-                reason = getattr(resp, "stop_reason", None)
                 raise EmptyResponseError(
                     f"the model used its whole {max_tokens}-token budget "
                     f"without writing an answer (stop_reason={reason}). "
@@ -171,12 +183,41 @@ class ClaudeClient:
                 logger.warning("Claude returned no text: %s", e)
                 raise
             except Exception as e:  # anthropic transport/API errors
+                permanent = self._permanent_problem(e)
+                if permanent:
+                    logger.error("Claude rejected the request: %s", e)
+                    raise ClaudeError(permanent) from e
                 last_error = e
                 logger.warning("Claude call failed (attempt %d/%d): %s",
                                attempt + 1, self.MAX_ATTEMPTS, e)
         raise ClaudeError(
             f"Claude is unavailable after {self.MAX_ATTEMPTS} attempts. "
             f"This is usually temporary — please try again. ({last_error})")
+
+    @staticmethod
+    def _permanent_problem(error: Exception) -> str:
+        """What to tell the operator when retrying cannot help, else "".
+
+        Every failure used to be retried and then called "usually temporary",
+        which for an empty credit balance is simply wrong.
+        """
+        status = getattr(error, "status_code", None)
+        text = str(getattr(error, "message", "") or error)
+        if "credit balance" in text.lower():
+            return ("the Anthropic API credit is used up. Top it up at "
+                    "platform.claude.com → Settings → Billing, then try again.")
+        if status in (401, 403):
+            return ("the Anthropic API key was rejected. Check the key on the "
+                    f"server (HTTP {status}).")
+        if status in (400, 404, 413, 422):
+            return f"Claude rejected the request (HTTP {status}): {text[:300]}"
+        return ""
+
+    @staticmethod
+    def _strip_fence(text: str) -> str:
+        """Plain HTML, even when the model wraps it in a ```html block."""
+        m = re.fullmatch(r"\s*```[a-zA-Z]*\n(.*?)\n?```\s*", text, re.S)
+        return (m.group(1) if m else text).strip()
 
     @staticmethod
     def _parse_json(text: str) -> dict:
@@ -224,7 +265,10 @@ Anweisung: {instruction}
 
 Artikel:
 {body_html}"""
-        return (await self._ask(prompt)).strip()
+        # A 1,400-word German article is about 4,000 tokens on its own. The old
+        # 4,096 limit left no room for it, let alone for thinking.
+        return self._strip_fence(
+            await self._ask(prompt, max_tokens=16000, effort="low"))
 
     async def apply_review_notes(self, body_html: str, notes: list) -> str:
         """Rewrite the article from comments left in the Google Doc.
@@ -270,7 +314,8 @@ Artikel:
         # Without an effort cap a long article can spend the entire budget on
         # thinking and return no text at all — every other large call sets this,
         # and this one was missed.
-        return (await self._ask(prompt, max_tokens=16000, effort="low")).strip()
+        return self._strip_fence(
+            await self._ask(prompt, max_tokens=16000, effort="low"))
 
     async def self_check(self, draft: dict) -> dict:
         prompt = f"""Prüfe diesen Artikelentwurf gegen deine Richtlinien: deutsch in \
@@ -286,13 +331,14 @@ Artikel: {draft.get("body_html")}
 
 Antworte als JSON: {{"ok": true/false, "issues": ["konkrete Probleme, leer wenn ok"]}}"""
         result = self._parse_json(
-            await self._ask(prompt, max_tokens=1024, output_schema=CHECK_SCHEMA))
+            await self._ask(prompt, max_tokens=4096, output_schema=CHECK_SCHEMA,
+                            effort="low"))
         return {"ok": bool(result.get("ok")), "issues": list(result.get("issues") or [])}
 
     async def alt_text(self, description: str) -> str:
         prompt = (f"Schreibe einen prägnanten deutschen Alt-Text (max. 125 Zeichen) "
                   f"für dieses Bild: {description}. Antworte nur mit dem Alt-Text.")
-        return (await self._ask(prompt, max_tokens=200)).strip()
+        return (await self._ask(prompt, max_tokens=2048, effort="low")).strip()
 
 
 # --- SEO long-form articles (from "Prompt for Blogs (Automation)") -------------
@@ -726,7 +772,7 @@ Redakteur bestätigt sie in Telegram auf Englisch. „reason“ ebenfalls auf En
 Antworte als JSON: {{"is_general_rule": true/false, "rule_text": "…",
 "rule_text_en": "the same rule in English", "reason": "short, in English"}}"""
     result = claude._parse_json(await claude._ask(
-        prompt, max_tokens=1024, output_schema=RULE_SCHEMA))
+        prompt, max_tokens=4096, output_schema=RULE_SCHEMA, effort="low"))
     return result
 
 
@@ -843,6 +889,6 @@ Antworte als JSON: {{"proposals": [{{"keyword": "...", "title": "...",
 "outline": ["..."], "supporting_keywords": ["..."], "value": "..."}}]}}"""
     system = _seo_system_prompt(pillar, house_rules_block, include_style=False)
     result = claude._parse_json(await claude._ask(
-        prompt, max_tokens=4096, output_schema=PROPOSALS_SCHEMA, system=system,
+        prompt, max_tokens=8000, output_schema=PROPOSALS_SCHEMA, system=system,
         effort="low"))
     return result.get("proposals", [])
