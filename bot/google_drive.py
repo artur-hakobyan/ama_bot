@@ -427,18 +427,20 @@ class GoogleDocs:
         comment sits on the passage it is about. Each note carries the quoted
         text so the rewrite knows exactly which passage to change.
 
-        Returns [{"quote": str, "note": str, "kind": "comment"|"highlight"}].
+        Returns [{"quote", "note", "kind": "comment"|"highlight", "key"}].
+        A comment's key changes when someone replies to it, so the caller can
+        skip what it already applied and still pick up a follow-up. Highlights
+        have no key: rewriting the document removes them.
+
+        Raises if the comments cannot be read: an empty list would tell the
+        reviewer their comments do not exist.
         """
         notes = []
-        try:
-            data = self._drive.comments().list(
-                fileId=file_id,
-                fields=("comments(content,resolved,quotedFileContent/value,"
-                        "replies(content))"),
-                pageSize=100).execute()
-        except Exception as e:
-            logger.warning("Could not read comments on %s: %s", file_id, e)
-            data = {}
+        data = self._drive.comments().list(
+            fileId=file_id,
+            fields=("comments(id,modifiedTime,content,resolved,"
+                    "quotedFileContent/value,replies(content))"),
+            pageSize=100).execute()
         for c in data.get("comments", []):
             if c.get("resolved"):
                 continue            # already dealt with; re-applying would undo it
@@ -449,7 +451,8 @@ class GoogleDocs:
                 continue
             quote = (c.get("quotedFileContent") or {}).get("value", "")
             notes.append({"quote": _unescape(quote), "note": text,
-                          "kind": "comment"})
+                          "kind": "comment",
+                          "key": f"{c.get('id', '')}@{c.get('modifiedTime', '')}"})
         notes += self._highlights(file_id)
         return notes
 

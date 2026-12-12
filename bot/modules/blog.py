@@ -113,10 +113,10 @@ class Progress:
                 pass
         return False
 
-    async def done(self, text: str):
+    async def done(self, text: str, **kwargs):
         """Replace the spinner with a final, static line."""
         try:
-            await self._message.edit_text(text)
+            await self._message.edit_text(text, **kwargs)
             self._last = text
         except Exception:
             pass
@@ -1677,16 +1677,34 @@ async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
         # one-minute estimate made a normal wait look like a hang.
         spinner = Progress(status, "💬 Applying your comments", eta_seconds=180)
         try:
-            notes = services.docs.review_notes(draft["doc_file_id"])
+            found = services.docs.review_notes(draft["doc_file_id"])
         except Exception as e:
             logger.warning("Could not read review notes: %s", e)
             await spinner.done(f"❌ Could not read the document: {e}")
             return
+        # Applied comments stay open in the Doc. Without this every press
+        # re-applied all of them (10, then 16, then 20 on one article).
+        applied = services.db.applied_notes(draft["doc_file_id"])
+        notes = [n for n in found if n.get("key") not in applied]
         if not notes:
-            await spinner.done(
-                "📄 No open comments found in the Doc.\n"
-                "Comment on a passage (or highlight it) and press the button "
-                "again. Resolved comments are skipped.")
+            if found:
+                text = (f"✅ All {len(found)} comment(s) in the Doc were already "
+                        "applied.\nAdd a new comment, or reply to an old one, "
+                        "and press the button again.")
+            else:
+                text = ("📄 Google has no comments saved in this Doc.\n\n"
+                        "• Open it with the button below and check that your "
+                        "comments are there.\n"
+                        "• A comment is saved only after you press "
+                        "“Comment” / the send arrow.\n"
+                        "• Use the Google Docs app or a browser where you are "
+                        "signed in.\n\n"
+                        "Highlighting a passage also works. Resolved comments "
+                        "are skipped.")
+            link = draft.get("doc_url")
+            await spinner.done(text, reply_markup=InlineKeyboardMarkup(
+                [[InlineKeyboardButton("📄 Open the Google Doc", url=link)]])
+                if link else None)
             return
         try:
             async with spinner:
@@ -1697,6 +1715,8 @@ async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await spinner.done(f"❌ Claude error: {e}")
             return
         services.db.update_draft(arg, body_html=new_body)
+        services.db.mark_notes_applied(
+            draft["doc_file_id"], [n["key"] for n in notes if n.get("key")])
         services.db.log_audit(user_id, "doc_notes_applied", arg, "ok",
                               f"{len(notes)} notes")
         from bot import style_check

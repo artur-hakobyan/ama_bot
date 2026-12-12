@@ -58,6 +58,12 @@ CREATE TABLE IF NOT EXISTS images_used (
   draft_id TEXT,
   used_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
+CREATE TABLE IF NOT EXISTS notes_applied (
+  file_id TEXT NOT NULL,
+  note_key TEXT NOT NULL,
+  applied_at TEXT NOT NULL DEFAULT (datetime('now')),
+  PRIMARY KEY (file_id, note_key)
+);
 CREATE TABLE IF NOT EXISTS audit_log (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   user_id INTEGER NOT NULL,
@@ -373,6 +379,19 @@ class Database:
         return [dict(r) for r in self._conn.execute(
             "SELECT id, user_id, title_a, doc_url FROM drafts"
             " WHERE status = 'pending' ORDER BY created_at DESC")]
+
+    # --- review comments ---
+    # Applied comments stay open in the Doc (they are the reviewer's, and the
+    # bot does not resolve them), so what was applied is remembered here.
+    def mark_notes_applied(self, file_id: str, keys: list):
+        self._conn.executemany(
+            "INSERT OR IGNORE INTO notes_applied (file_id, note_key) VALUES (?, ?)",
+            [(file_id, k) for k in keys])
+        self._conn.commit()
+
+    def applied_notes(self, file_id: str) -> set:
+        return {r["note_key"] for r in self._conn.execute(
+            "SELECT note_key FROM notes_applied WHERE file_id = ?", (file_id,))}
 
     # --- image inventory ---
     def mark_image_used(self, file_id: str, name: str, draft_id: str = ""):
